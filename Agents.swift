@@ -335,7 +335,7 @@ func conductorWorkspaces() throws -> [Workspace] {
                w.branch as branch, w.created_at as created,
                s.id as sid, s.status as status, s.agent_type as agent, s.title as title,
                s.updated_at as supdated, s.claude_session_id as csid
-        from workspaces w join repos r on r.id = w.repository_id
+        from workspaces w join repos r on r.id = w.project_id
         left join sessions s on s.workspace_id = w.id and s.is_hidden = 0
         where w.state = 'ready'
         """)
