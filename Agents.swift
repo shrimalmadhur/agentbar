@@ -7,7 +7,7 @@ import UserNotifications
 // The Agents tab: the coding agents running on this Mac, grouped by
 // workspace. Everything is read, nothing is written:
 //   - Conductor: its SQLite database (workspaces and their agent sessions)
-//   - herdr: `herdr agent list`
+//   - herdr: `herdr-core ls` (the Herdr app) and `herdr agent list` (classic herdr)
 //   - Claude Code in any other terminal: ~/.claude/sessions/<pid>.json, which
 //     every interactive Claude Code process keeps up to date
 //   - Claude Code background jobs: ~/.claude/jobs/<id>/state.json
@@ -324,7 +324,7 @@ func checkout(_ cwd: String) -> Workspace? {
 }
 
 func kind(_ s: String?) -> Kind {
-    switch s { case "claude": .claude; case "codex": .codex; default: .other }
+    switch s { case "claude", "claude-code": .claude; case "codex": .codex; default: .other }
 }
 
 // MARK: Sources
@@ -393,10 +393,44 @@ struct LocalAgent {
     let cwd: String
 }
 
+/// The Herdr app's terminals that run an agent. Plain shells report no status.
+/// Their addresses get an "hc:" prefix so `Target.open` can tell them from
+/// classic herdr panes.
+func herdrCoreAgents() throws -> [LocalAgent] {
+    let bin = "\(home)/.local/bin/herdr-core"
+    // Checked first so a stopped server reads as no agents, not a failure.
+    guard FileManager.default.isExecutableFile(atPath: bin),
+          FileManager.default.fileExists(atPath: "\(home)/.local/state/herdr-core/default/default.sock")
+    else { return [] }
+    guard let data = run(bin, ["ls", "--json"]),
+          let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let list = json["terminals"] as? [[String: Any]]
+    else { throw Failure("`herdr-core ls` failed") }
+    return list.compactMap { t in
+        guard let addr = t["address"] as? String, let cwd = t["cwd"] as? String,
+              let raw = t["status"] as? String else { return nil }
+        let status: Status = switch raw {
+        case "blocked": .needsYou
+        case "working": .working
+        default: .idle
+        }
+        let place = t["where"] as? String ?? ""
+        return LocalAgent(agent: Agent(id: "hc:" + addr, kind: kind(t["agent"] as? String), source: .herdr,
+                                       title: place.isEmpty ? "herdr \(addr)" : place,
+                                       status: status, label: raw == "blocked" ? "needs input" : raw,
+                                       herdrPane: "hc:" + addr),
+                          cwd: cwd)
+    }
+}
+
 func herdrAgents() throws -> [LocalAgent] {
     // GUI apps don't get the login shell's PATH.
     let candidates = ["\(home)/.local/bin/herdr", "/opt/homebrew/bin/herdr", "/usr/local/bin/herdr"]
     guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return [] }
+    // `herdr agent list` exits 1 both when the server is down and when it fails;
+    // the socket tells the two apart.
+    let socket = ProcessInfo.processInfo.environment["HERDR_SOCKET_PATH"] ?? "\(home)/.config/herdr/herdr.sock"
+    guard FileManager.default.fileExists(atPath: socket) else { return [] }
     guard let data = run(bin, ["agent", "list"]),
           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           let list = (json["result"] as? [String: Any])?["agents"] as? [[String: Any]]
@@ -485,7 +519,8 @@ func collect() -> Snapshot {
     do { workspaces = try conductorWorkspaces() } catch { snap.problems.append("Conductor: \(error.localizedDescription)") }
 
     var local: [LocalAgent] = []
-    do { local = try herdrAgents() } catch { snap.problems.append("herdr: \(error.localizedDescription)") }
+    do { local = try herdrCoreAgents() } catch { snap.problems.append("Herdr app: \(error.localizedDescription)") }
+    do { local += try herdrAgents() } catch { snap.problems.append("herdr: \(error.localizedDescription)") }
 
     local += claudeJobs()
 
@@ -653,7 +688,10 @@ struct Target {
     // its own changes the app's view without bringing its window forward, so
     // on another display or Space nothing visible happens.
     func open() {
-        if let pane {
+        if let pane, pane.hasPrefix("hc:") {
+            // The Herdr app has no way to focus a terminal from outside it.
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Herdr.app"))
+        } else if let pane {
             let bin = ["\(home)/.local/bin/herdr", "/opt/homebrew/bin/herdr", "/usr/local/bin/herdr"]
                 .first { FileManager.default.isExecutableFile(atPath: $0) }
             if let bin { _ = run(bin, ["agent", "focus", pane]) }
