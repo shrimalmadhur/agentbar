@@ -8,23 +8,52 @@ import UserNotifications
 // workspace. Everything is read, nothing is written:
 //   - Conductor: its SQLite database (workspaces and their agent sessions)
 //   - herdr: `herdr-core ls` (the Herdr app) and `herdr agent list` (classic herdr)
+//   - Antigravity: ~/.gemini/antigravity-cli/conversation_summaries.db and
+//     ~/.gemini/antigravity/conversation_summaries.db (sessions, subagents,
+//     and transcripts under brain/<id>/.system_generated/logs/transcript.jsonl)
 //   - Claude Code in any other terminal: ~/.claude/sessions/<pid>.json, which
 //     every interactive Claude Code process keeps up to date
 //   - Claude Code background jobs: ~/.claude/jobs/<id>/state.json
-//   - subagents: Claude Code's transcripts under ~/.claude/projects, and
-//     Codex's thread table in ~/.codex/state_5.sqlite
+//   - subagents: Claude Code's transcripts under ~/.claude/projects,
+//     Codex's thread table in ~/.codex/state_5.sqlite, and Antigravity's
+//     conversation_summaries.db
 //   - running commands: the shell processes each agent process has started
 // Each source is read on its own, so one failing leaves the others working.
 
 let home = FileManager.default.homeDirectoryForCurrentUser.path
 let conductorDB = home + "/Library/Application Support/com.conductor.app/conductor.db"
+let antigravityCLIDir = home + "/.gemini/antigravity-cli"
+let antigravityAppDir = home + "/.gemini/antigravity"
 
-enum Kind { case claude, codex, other }
+enum Kind { case claude, codex, antigravity, other }
 enum Source: String, CaseIterable {
-    case conductor = "Conductor", herdr, terminal = "Terminal", job = "Background job"
+    case conductor = "Conductor", herdr, antigravity = "Antigravity", terminal = "Terminal", job = "Background job"
 
     var tint: Color {
-        switch self { case .conductor: hex(0x5FC9C0); case .herdr: hex(0xE07FB8); case .terminal: .secondary; case .job: hex(0xD9C26A) }
+        switch self {
+        case .conductor: hex(0x5FC9C0)
+        case .herdr: hex(0xE07FB8)
+        case .antigravity: antigravityPurple
+        case .terminal: .secondary
+        case .job: hex(0xD9C26A)
+        }
+    }
+}
+
+func brand(_ k: Kind) -> Color {
+    switch k {
+    case .claude: claudeOrange
+    case .codex: codexBlue
+    case .antigravity: antigravityPurple
+    case .other: .secondary
+    }
+}
+
+func kindIcon(_ k: Kind) -> String {
+    switch k {
+    case .codex: "terminal.fill"
+    case .antigravity: "sparkles"
+    case .claude, .other: "sparkle"
     }
 }
 
@@ -44,9 +73,10 @@ struct Agent: Identifiable {
     var since: Date?
     var detail: String? // what a blocked background job needs from you
     var lastMessage: String?
-    var sessionID: String? // Claude Code session or Codex thread; tasks name it as their parent
+    var sessionID: String? // Claude Code session, Codex thread, or Antigravity conversation; tasks name it as their parent
     var herdrPane: String?
     var conductorSession: String?
+    var antigravitySession: String?
 }
 
 struct Workspace: Identifiable {
@@ -230,23 +260,36 @@ func commandTitle(_ c: String) -> String {
     return String(s.trimmingCharacters(in: .whitespaces).prefix(200))
 }
 
-/// Shells started directly by a Claude Code or Codex process, by that process's
-/// working folder. MCP servers are also children of agents but run node or npm,
-/// not a shell, so they're left out.
-func runningCommands(claudeSessions: [Int32: String]) -> [(cwd: String, task: BackgroundTask)] {
-    let procs = processes()
+/// Shells started directly by a Claude Code, Codex, or Antigravity process, by
+/// that process's working folder. MCP servers are also children of agents but
+/// run node or npm, not a shell, so they're left out.
+func runningCommands(procs: [Proc], claudeSessions: [Int32: String], antigravitySessions: [Int32: String],
+                     subagentWorktrees: [(path: String, rootCwd: String, id: String)]) -> [(cwd: String, task: BackgroundTask)] {
     let shells = ["/bin/zsh", "/bin/bash", "/bin/sh", "zsh", "bash", "sh"]
     let codexPids = Set(procs.filter { $0.command.range(of: #"(^|/)codex( |$)"#, options: .regularExpression) != nil }.map(\.pid))
+    let agyPids = Set(procs.filter { p in
+        p.command.range(of: #"(^|/)(agy|antigravity)( |$)"#, options: .regularExpression) != nil
+            || (p.command.contains("/Antigravity.app/") && p.command.contains("language_server"))
+    }.map(\.pid))
     var out: [(String, BackgroundTask)] = []
     for p in procs {
         let isClaude = claudeSessions[p.ppid] != nil
-        guard isClaude || codexPids.contains(p.ppid),
+        let isCodex = codexPids.contains(p.ppid)
+        let isAgy = antigravitySessions[p.ppid] != nil || agyPids.contains(p.ppid)
+        guard isClaude || isCodex || isAgy,
               shells.contains(where: { p.command.hasPrefix($0 + " ") }),
-              let dir = cwd(of: p.pid)
+              let rawDir = cwd(of: p.pid)
         else { continue }
-        out.append((dir, BackgroundTask(id: "p:\(p.pid)", isCommand: true, agent: isClaude ? .claude : .codex,
+        var dir = rawDir
+        var parent = isClaude ? claudeSessions[p.ppid] : antigravitySessions[p.ppid]
+        if isAgy, let wt = subagentWorktrees.first(where: { contains($0.path, rawDir) }) {
+            dir = wt.rootCwd
+            parent = wt.id
+        }
+        let agentKind: Kind = isClaude ? .claude : isCodex ? .codex : .antigravity
+        out.append((dir, BackgroundTask(id: "p:\(p.pid)", isCommand: true, agent: agentKind,
                                         title: commandTitle(p.command), running: true, since: p.started,
-                                        parent: claudeSessions[p.ppid])))
+                                        parent: parent)))
     }
     return out
 }
@@ -294,6 +337,29 @@ func transcriptLastMessage(cwd: String, session: String) -> String? {
     return nil
 }
 
+/// The last assistant text in an Antigravity transcript, read from the file's
+/// final 512 KB.
+func antigravityLastMessage(conversation id: String, appDirs: [String] = [antigravityCLIDir, antigravityAppDir]) -> String? {
+    for dir in appDirs {
+        let path = "\(dir)/brain/\(id)/.system_generated/logs/transcript.jsonl"
+        guard let h = FileHandle(forReadingAtPath: path) else { continue }
+        defer { try? h.close() }
+        let end = (try? h.seekToEnd()) ?? 0
+        try? h.seek(toOffset: end > 512_000 ? end - 512_000 : 0)
+        guard let data = try? h.readToEnd() else { continue }
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n").reversed() {
+            guard let j = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                  j["type"] as? String == "PLANNER_RESPONSE",
+                  let raw = j["content"] as? String
+            else { continue }
+            let text = raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+            if !text.isEmpty { return String(text.prefix(600)) }
+        }
+    }
+    return nil
+}
+
 /// The git checkout containing `cwd`. Read from .git directly: one `git`
 /// process per agent every refresh would be the slowest thing here.
 func checkout(_ cwd: String) -> Workspace? {
@@ -323,8 +389,14 @@ func checkout(_ cwd: String) -> Workspace? {
     return nil
 }
 
-func kind(_ s: String?) -> Kind {
-    switch s { case "claude", "claude-code": .claude; case "codex": .codex; default: .other }
+func kind(_ s: String?, model: String? = nil) -> Kind {
+    switch s {
+    case "claude", "claude-code": .claude
+    case "codex": .codex
+    case "antigravity": .antigravity
+    case "acp" where model?.hasPrefix("antigravity:") == true: .antigravity
+    default: .other
+    }
 }
 
 // MARK: Sources
@@ -334,8 +406,8 @@ func conductorWorkspaces() throws -> [Workspace] {
         select w.id as wid, coalesce(r.name, p.display_name, pr.name) as repo,
                w.directory_name as dir, w.workspace_path as path,
                w.branch as branch, w.created_at as created,
-               s.id as sid, s.status as status, s.agent_type as agent, s.title as title,
-               s.updated_at as supdated, s.claude_session_id as csid
+               s.id as sid, s.status as status, s.agent_type as agent, s.model as model,
+               s.title as title, s.updated_at as supdated, s.claude_session_id as csid
         from workspaces w
         -- As of Nov 2026 every project_id is a repos.id and the projects tables
         -- are empty; the projects joins assume project_id becomes a projects.id.
@@ -372,7 +444,7 @@ func conductorWorkspaces() throws -> [Workspace] {
         case let other: (.idle, other)
         }
         byID[wid]!.agents.append(Agent(
-            id: "c:" + sid, kind: kind(r["agent"]), source: .conductor,
+            id: "c:" + sid, kind: kind(r["agent"], model: r["model"]), source: .conductor,
             title: r["title"] ?? "Untitled", status: status, label: label,
             since: parseDate(r["supdated"]), sessionID: r["csid"], conductorSession: sid))
     }
@@ -383,7 +455,11 @@ func conductorWorkspaces() throws -> [Workspace] {
         let busy = w.agents.filter { $0.status != .idle }
         let latestIdle = w.agents.filter { $0.status == .idle }.max { ($0.since ?? .distantPast) < ($1.since ?? .distantPast) }
         w.agents = busy.isEmpty ? (latestIdle.map { [$0] } ?? []) : busy
-        for i in w.agents.indices { w.agents[i].lastMessage = w.agents[i].conductorSession.flatMap(conductorLastMessage) }
+        for i in w.agents.indices {
+            let a = w.agents[i]
+            w.agents[i].lastMessage = a.conductorSession.flatMap(conductorLastMessage)
+                ?? (a.kind == .antigravity ? a.sessionID.flatMap { antigravityLastMessage(conversation: $0) } : nil)
+        }
         return w
     }
 }
@@ -508,6 +584,160 @@ func claudeProcesses() -> [ClaudeProcess] {
     }
 }
 
+struct AntigravityConversation {
+    let id: String
+    let appDir: String
+    let title: String
+    let preview: String
+    let status: String
+    let source: String
+    let agentName: String
+    let parentID: String
+    let notFullyIdle: Bool
+    let workspacePaths: [String]
+    let updatedAt: Date?
+
+    var primaryWorkspace: String? { workspacePaths.first }
+    var isRunning: Bool { status == "CASCADE_RUN_STATUS_RUNNING" }
+}
+
+func parseWorkspaceURIs(_ raw: String?) -> [String] {
+    guard let raw, let data = raw.data(using: .utf8),
+          let uris = (try? JSONSerialization.jsonObject(with: data)) as? [String]
+    else { return [] }
+    return uris.compactMap { u in
+        if u.hasPrefix("file://") { return URL(string: u)?.path ?? String(u.dropFirst(7)) }
+        return u.hasPrefix("/") ? u : nil
+    }
+}
+
+func antigravityConversations(in appDir: String) throws -> [AntigravityConversation] {
+    let db = appDir + "/conversation_summaries.db"
+    guard FileManager.default.fileExists(atPath: db) else { return [] }
+    let rows = try query(db, """
+        select conversation_id, title, preview, status, source, agent_name,
+               parent_conversation_id, not_fully_idle, workspace_uris, last_modified_time
+        from conversation_summaries
+        where killed = 0
+        order by last_modified_time desc
+        """)
+    return rows.compactMap { r in
+        guard let id = r["conversation_id"] else { return nil }
+        let rawDate = parseDate(r["last_modified_time"])
+        let updated = rawDate.flatMap { $0.timeIntervalSince1970 > 86400 ? $0 : nil }
+        let nfi = (r["not_fully_idle"] ?? "0").lowercased()
+        return AntigravityConversation(
+            id: id, appDir: appDir,
+            title: r["title"] ?? "",
+            preview: r["preview"] ?? "",
+            status: r["status"] ?? "",
+            source: r["source"] ?? "",
+            agentName: r["agent_name"] ?? "",
+            parentID: r["parent_conversation_id"] ?? "",
+            notFullyIdle: nfi != "0" && nfi != "false" && !nfi.isEmpty,
+            workspacePaths: parseWorkspaceURIs(r["workspace_uris"]),
+            updatedAt: updated)
+    }
+}
+
+func antigravityPresenceIDs() -> Set<String> {
+    let dir = antigravityCLIDir + "/presence"
+    let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+    return Set(files.filter { $0.hasSuffix(".lock") }.map { String($0.dropLast(5)) })
+}
+
+struct AntigravityProcess {
+    let pid: Int32
+    let cwd: String
+    let started: Date
+    let explicitSession: String?
+}
+
+func antigravityProcesses(from procs: [Proc]) -> [AntigravityProcess] {
+    let nonInteractive: Set<String> = [
+        "acp", "agent", "agents", "changelog", "conversations", "help",
+        "install", "mcp", "mic-serve", "models", "plugin", "plugins",
+        "remote-control", "update", "usage",
+    ]
+    let nonInteractiveFlags: Set<String> = ["-p", "--print", "--prompt", "-h", "--help"]
+    return procs.compactMap { p in
+        let parts = p.command.split(separator: " ").map(String.init)
+        guard let exe = parts.first, URL(fileURLWithPath: exe).lastPathComponent == "agy" else { return nil }
+        let args = Array(parts.dropFirst())
+        if args.contains(where: nonInteractiveFlags.contains) { return nil }
+        if let firstArg = args.first(where: { !$0.hasPrefix("-") }), nonInteractive.contains(firstArg) { return nil }
+        guard let dir = cwd(of: p.pid) else { return nil }
+        var explicit: String?
+        for i in args.indices where (args[i] == "-r" || args[i] == "--resume" || args[i] == "--conversation") && i + 1 < args.count {
+            explicit = args[i + 1]
+        }
+        return AntigravityProcess(pid: p.pid, cwd: dir, started: p.started, explicitSession: explicit)
+    }
+}
+
+func antigravitySubagentTitle(_ c: AntigravityConversation) -> String {
+    if !c.title.isEmpty {
+        return c.agentName.isEmpty || c.agentName == "self" ? c.title : "\(c.agentName): \(c.title)"
+    }
+    // Worktree folders encode the subagent role:
+    // ".../subagent-Issue-248-AGENTS-md-Author-self-e0aae896"
+    if let path = c.primaryWorkspace {
+        let base = URL(fileURLWithPath: path).lastPathComponent
+        if base.hasPrefix("subagent-") {
+            var role = String(base.dropFirst("subagent-".count))
+            role = role.replacingOccurrences(of: #"-[0-9a-f]{8}$"#, with: "", options: .regularExpression)
+            if !c.agentName.isEmpty, role.hasSuffix("-\(c.agentName)") {
+                role = String(role.dropLast(c.agentName.count + 1))
+            }
+            role = role.replacingOccurrences(of: "-", with: " ").trimmingCharacters(in: .whitespaces)
+            if !role.isEmpty {
+                return c.agentName.isEmpty || c.agentName == "self" ? role : "\(c.agentName): \(role)"
+            }
+        }
+    }
+    if !c.preview.isEmpty && !c.preview.hasPrefix("<") {
+        let p = c.preview.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        if !p.isEmpty { return String(p.prefix(120)) }
+    }
+    return c.agentName.isEmpty ? "subagent" : c.agentName
+}
+
+func antigravitySubagents(conversations: [AntigravityConversation])
+    -> (tasks: [(cwd: String, task: BackgroundTask)], worktrees: [(path: String, rootCwd: String, id: String)]) {
+    let byID = Dictionary(conversations.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    func rootWorkspace(of c: AntigravityConversation) -> String? {
+        var cur = c
+        var seen: Set<String> = [cur.id]
+        while !cur.parentID.isEmpty, let parent = byID[cur.parentID], seen.insert(parent.id).inserted {
+            cur = parent
+        }
+        return cur.primaryWorkspace ?? c.primaryWorkspace
+    }
+    var tasks: [(String, BackgroundTask)] = []
+    var worktrees: [(String, String, String)] = []
+    for c in conversations where !c.parentID.isEmpty {
+        guard let rootCwd = rootWorkspace(of: c) else { continue }
+        if let wt = c.primaryWorkspace, wt.contains("/worktrees/") {
+            worktrees.append((wt, rootCwd, c.id))
+        }
+        let recent = c.updatedAt.map { -$0.timeIntervalSinceNow < 600 } ?? false
+        guard c.isRunning || recent else { continue }
+        tasks.append((rootCwd, BackgroundTask(
+            id: c.id, isCommand: false, agent: .antigravity,
+            title: antigravitySubagentTitle(c), running: c.isRunning,
+            since: c.updatedAt, parent: c.parentID)))
+    }
+    return (tasks, worktrees)
+}
+
+func matchAntigravityConversation(cwd: String, explicitID: String?, in topLevel: [AntigravityConversation],
+                                  presence: Set<String>) -> AntigravityConversation? {
+    if let explicitID, let c = topLevel.first(where: { $0.id == explicitID }) { return c }
+    if let c = topLevel.first(where: { presence.contains($0.id) && $0.workspacePaths.contains(cwd) }) { return c }
+    return topLevel.first(where: { $0.updatedAt != nil && $0.workspacePaths.contains(cwd) })
+}
+
 struct Snapshot {
     var workspaces: [Workspace] = []
     var problems: [String] = []
@@ -524,22 +754,90 @@ func collect() -> Snapshot {
 
     local += claudeJobs()
 
+    let procs = processes()
     let claude = claudeProcesses()
-    // herdr reports no pid, so a herdr Claude agent is matched to its process by folder.
-    for i in local.indices where local[i].agent.source == .herdr && local[i].agent.kind == .claude {
-        if let p = claude.first(where: { $0.terminal && $0.cwd == local[i].cwd }), let s = p.session {
-            local[i].agent.lastMessage = transcriptLastMessage(cwd: p.cwd, session: s)
-            local[i].agent.sessionID = s
+
+    var agyCLIConvs: [AntigravityConversation] = []
+    do { agyCLIConvs = try antigravityConversations(in: antigravityCLIDir) }
+    catch { snap.problems.append("Antigravity CLI: \(error.localizedDescription)") }
+    var agyAppConvs: [AntigravityConversation] = []
+    do { agyAppConvs = try antigravityConversations(in: antigravityAppDir) }
+    catch { snap.problems.append("Antigravity app: \(error.localizedDescription)") }
+
+    let agyCLITop = agyCLIConvs.filter { $0.parentID.isEmpty }
+    let agyPresence = antigravityPresenceIDs()
+    let agyProcs = antigravityProcesses(from: procs)
+
+    // herdr reports no pid, so a herdr Claude or Antigravity agent is matched to its session by folder.
+    for i in local.indices where local[i].agent.source == .herdr {
+        if local[i].agent.kind == .claude {
+            if let p = claude.first(where: { $0.terminal && $0.cwd == local[i].cwd }), let s = p.session {
+                local[i].agent.lastMessage = transcriptLastMessage(cwd: p.cwd, session: s)
+                local[i].agent.sessionID = s
+            }
+        } else if local[i].agent.kind == .antigravity {
+            let explicit = agyProcs.first(where: { $0.cwd == local[i].cwd })?.explicitSession
+            if let c = matchAntigravityConversation(cwd: local[i].cwd, explicitID: explicit,
+                                                    in: agyCLITop, presence: agyPresence) {
+                if !c.title.isEmpty { local[i].agent.title = c.title }
+                local[i].agent.sessionID = c.id
+                local[i].agent.since = c.updatedAt
+                local[i].agent.lastMessage = antigravityLastMessage(conversation: c.id, appDirs: [antigravityCLIDir])
+            }
         }
     }
-    let herdrCwds = Set(local.filter { $0.agent.source == .herdr && $0.agent.kind == .claude }.map(\.cwd))
-    for p in claude where p.terminal && !herdrCwds.contains(p.cwd) {
+    let herdrClaudeCwds = Set(local.filter { $0.agent.source == .herdr && $0.agent.kind == .claude }.map(\.cwd))
+    for p in claude where p.terminal && !herdrClaudeCwds.contains(p.cwd) {
         let status: Status = p.status == "busy" ? .working : .idle
         var a = Agent(id: "t:\(p.pid)", kind: .claude, source: .terminal, title: p.name, status: status,
                       label: p.status == "busy" ? "working" : p.status, since: p.since)
         a.lastMessage = p.session.flatMap { transcriptLastMessage(cwd: p.cwd, session: $0) }
         a.sessionID = p.session
         local.append(LocalAgent(agent: a, cwd: p.cwd))
+    }
+
+    var agyPidSessions: [Int32: String] = [:]
+    let herdrAgyCwds = Set(local.filter { $0.agent.source == .herdr && $0.agent.kind == .antigravity }.map(\.cwd))
+    for p in agyProcs {
+        let conv = matchAntigravityConversation(cwd: p.cwd, explicitID: p.explicitSession,
+                                                in: agyCLITop, presence: agyPresence)
+        if let id = conv?.id { agyPidSessions[p.pid] = id }
+        guard !herdrAgyCwds.contains(p.cwd) else { continue }
+        let (status, label): (Status, String) = if conv?.isRunning == true {
+            (.working, "working")
+        } else if conv?.notFullyIdle == true {
+            (.working, "background tasks")
+        } else {
+            (.idle, "idle")
+        }
+        let title = (conv?.title.isEmpty == false ? conv!.title : nil) ?? "agy"
+        var a = Agent(id: "ag:\(p.pid)", kind: .antigravity, source: .terminal, title: title,
+                      status: status, label: label, since: conv?.updatedAt ?? p.started)
+        a.sessionID = conv?.id
+        a.lastMessage = conv.flatMap { antigravityLastMessage(conversation: $0.id, appDirs: [antigravityCLIDir]) }
+        local.append(LocalAgent(agent: a, cwd: p.cwd))
+    }
+
+    // Antigravity Desktop app native conversations (excluding CLI conversations mirrored into it).
+    let cliConvIDs = Set(agyCLIConvs.map(\.id))
+    let desktopTop = agyAppConvs.filter {
+        $0.parentID.isEmpty && $0.source != "CORTEX_TRAJECTORY_SOURCE_CLI"
+            && !cliConvIDs.contains($0.id) && $0.updatedAt != nil && $0.primaryWorkspace != nil
+    }
+    for (dir, convs) in Dictionary(grouping: desktopTop, by: { $0.primaryWorkspace! }) {
+        let busy = convs.filter { $0.isRunning || $0.notFullyIdle }
+        let chosen = busy.isEmpty
+            ? convs.max(by: { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }).map { [$0] } ?? []
+            : busy
+        for c in chosen {
+            let (status, label): (Status, String) = c.isRunning ? (.working, "working")
+                : c.notFullyIdle ? (.working, "background tasks") : (.idle, "idle")
+            let title = c.title.isEmpty ? "Antigravity" : c.title
+            var a = Agent(id: "agd:" + c.id, kind: .antigravity, source: .antigravity, title: title,
+                          status: status, label: label, since: c.updatedAt, sessionID: c.id, antigravitySession: c.id)
+            a.lastMessage = antigravityLastMessage(conversation: c.id, appDirs: [antigravityAppDir])
+            local.append(LocalAgent(agent: a, cwd: dir))
+        }
     }
 
     for l in local {
@@ -558,10 +856,22 @@ func collect() -> Snapshot {
     // this covers subagents of agents from all sources.
     var tasks = claude.flatMap { p in p.session.map { s in claudeSubagents(cwd: p.cwd, session: s).map { (p.cwd, $0) } } ?? [] }
     do { tasks += try codexSubagents() } catch { snap.problems.append("Codex subagents: \(error.localizedDescription)") }
-    tasks += runningCommands(claudeSessions: Dictionary(claude.compactMap { p in p.session.map { (p.pid, $0) } },
-                                                        uniquingKeysWith: { a, _ in a }))
+    // Merge CLI and Desktop Antigravity conversations (preferring CLI for live status).
+    let mergedAgyConvs = agyCLIConvs + agyAppConvs.filter { !cliConvIDs.contains($0.id) }
+    let agySubs = antigravitySubagents(conversations: mergedAgyConvs)
+    tasks += agySubs.tasks
+    tasks += runningCommands(procs: procs,
+                             claudeSessions: Dictionary(claude.compactMap { p in p.session.map { (p.pid, $0) } },
+                                                        uniquingKeysWith: { a, _ in a }),
+                             antigravitySessions: agyPidSessions,
+                             subagentWorktrees: agySubs.worktrees)
     for (dir, task) in tasks {
-        if let i = workspaces.firstIndex(where: { contains($0.path, dir) }) { workspaces[i].tasks.append(task) }
+        if let pid = task.parent,
+           let i = workspaces.firstIndex(where: { w in w.agents.contains { $0.sessionID == pid } }) {
+            workspaces[i].tasks.append(task)
+        } else if let i = workspaces.firstIndex(where: { contains($0.path, dir) }) {
+            workspaces[i].tasks.append(task)
+        }
     }
     // Sources only say "idle" once an agent's turn ends, even when subagents or
     // commands it started are still running; it is waiting on those, not done.
@@ -658,12 +968,14 @@ struct Target {
     var conductorID: String?
     var session: String?
     var pane: String?
+    var antigravitySession: String?
 
     init(_ w: Workspace, _ a: Agent?) {
         path = w.path
         conductorID = w.conductorID
         session = a?.conductorSession
         pane = a?.herdrPane ?? w.agents.first { $0.herdrPane != nil }?.herdrPane
+        antigravitySession = a?.antigravitySession ?? w.agents.first { $0.antigravitySession != nil }?.antigravitySession
     }
 
     init?(userInfo: [AnyHashable: Any]) {
@@ -672,6 +984,7 @@ struct Target {
         conductorID = userInfo["conductorID"] as? String
         session = userInfo["session"] as? String
         pane = userInfo["pane"] as? String
+        antigravitySession = userInfo["antigravitySession"] as? String
     }
 
     var userInfo: [String: String] {
@@ -679,10 +992,13 @@ struct Target {
         u["conductorID"] = conductorID
         u["session"] = session
         u["pane"] = pane
+        u["antigravitySession"] = antigravitySession
         return u
     }
 
-    var appName: String { pane != nil ? "herdr" : conductorID != nil ? "Conductor" : "Finder" }
+    var appName: String {
+        pane != nil ? "herdr" : conductorID != nil ? "Conductor" : antigravitySession != nil ? "Antigravity" : "Finder"
+    }
 
     // Each branch also activates the app it targets: a link or a pane switch on
     // its own changes the app's view without bringing its window forward, so
@@ -716,6 +1032,8 @@ struct Target {
             } else {
                 NSWorkspace.shared.open(url)
             }
+        } else if antigravitySession != nil {
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Antigravity.app"))
         } else {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
         }
@@ -972,9 +1290,9 @@ struct KindIcon: View {
     let kind: Kind
 
     var body: some View {
-        Image(systemName: kind == .codex ? "terminal.fill" : "sparkle")
+        Image(systemName: kindIcon(kind))
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(kind == .codex ? codexBlue : claudeOrange)
+            .foregroundStyle(brand(kind))
             .frame(width: 16)
     }
 }
@@ -997,7 +1315,7 @@ struct TaskList: View {
                 HStack(spacing: 8) {
                     Image(systemName: t.isCommand ? "chevron.right.square.fill" : "person.2.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(t.agent == .codex ? codexBlue : claudeOrange)
+                        .foregroundStyle(brand(t.agent))
                         .frame(width: 16)
                     Text(t.title)
                         .font(t.isCommand ? .system(size: 11, design: .monospaced) : .system(size: 11))

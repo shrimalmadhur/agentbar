@@ -15,14 +15,17 @@ struct Failure: LocalizedError {
 func parseDate(_ v: Any?) -> Date? {
     guard var s = v as? String else { return nil }
     // ISO8601DateFormatter rejects fractional seconds of any length, and
-    // Conductor also stores "2026-09-16 01:51:55" (UTC).
+    // Conductor ("2026-09-16 01:51:55") / Antigravity ("2026-12-05 22:29:55.724+00:00")
+    // use a space instead of "T".
     s = s.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
-    if !s.contains("T") { s = s.replacingOccurrences(of: " ", with: "T") + "Z" }
+    if !s.contains("T") { s = s.replacingOccurrences(of: " ", with: "T") }
+    if s.range(of: #"(Z|[+-]\d\d:?\d\d)$"#, options: .regularExpression) == nil { s += "Z" }
     return ISO8601DateFormatter().date(from: s)
 }
 
 let claudeOrange = Color(red: 0.85, green: 0.47, blue: 0.34)
 let codexBlue = Color(red: 0.30, green: 0.58, blue: 0.98)
+let antigravityPurple = Color(red: 0.64, green: 0.48, blue: 0.96)
 
 func rgb(_ r: Double, _ g: Double, _ b: Double) -> Color { Color(red: r, green: g, blue: b) }
 func hex(_ v: Int) -> Color { rgb(Double(v >> 16 & 0xFF) / 255, Double(v >> 8 & 0xFF) / 255, Double(v & 0xFF) / 255) }

@@ -1,8 +1,8 @@
 import Foundation
 import SwiftUI
 
-// The Accounts tab: switches the Claude Code login and shows Claude Code and
-// Codex usage limits.
+// The Accounts tab: switches the Claude Code login and shows Claude Code,
+// Codex, and Antigravity usage limits.
 //
 // Storage is shared with cc-auth (github.com/rsnodgrass/claude-code-auth), so
 // accounts saved there show up here without logging in again:
@@ -126,11 +126,13 @@ func refreshed(_ o: OAuth) async throws -> OAuth {
 /// Usage responses are saved to disk so a relaunch reuses them instead of
 /// calling the usage endpoints, which answer 429 when called often. Claude
 /// accounts use cc-auth's file for the slot, which records "_fetched_at" too.
+func cacheFile(_ name: String) -> URL {
+    FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/local.agentbar/\(name)")
+}
+
 func usageFile(slot: String?) -> URL {
-    guard let slot else {
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/local.agentbar/codex-usage.json")
-    }
+    guard let slot else { return cacheFile("codex-usage.json") }
     return slotsDir.appendingPathComponent(slot).appendingPathComponent("usage.json")
 }
 
@@ -204,6 +206,7 @@ struct Slot: Identifiable {
     let name: String
     var id: String { name }
     var email: String?
+    var subtitle: String?
     var tier: String?
     // nil when the plan has no such window (Codex Pro only has a weekly one).
     var fiveHour: UsageWindow?
@@ -261,6 +264,54 @@ func loadCodex(cacheMaxAge: TimeInterval) async throws -> Slot? {
     return s
 }
 
+// MARK: Antigravity
+
+/// Antigravity quota comes from `agy usage --json`, which returns remaining
+/// fractions for each model group (Gemini Models, Claude and GPT models).
+func loadAntigravity(cacheMaxAge: TimeInterval) async -> [Slot] {
+    let candidates = ["\(home)/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
+    guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return [] }
+    let file = cacheFile("antigravity-usage.json")
+    let u: [String: Any]
+    if let c = cachedUsage(file, maxAge: cacheMaxAge) {
+        u = c
+    } else {
+        guard let data = await Task.detached(operation: { run(bin, ["usage", "--json"]) }).value,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (json["status"] as? String) == "SUCCESS"
+        else {
+            return [Slot(name: "Antigravity", problem: "`agy usage` failed – run agy to refresh")]
+        }
+        u = json
+        saveUsage(u, file)
+    }
+    guard let groups = ((u["command"] as? [String: Any])?["data"] as? [String: Any])?["groups"] as? [[String: Any]],
+          !groups.isEmpty
+    else {
+        return [Slot(name: "Antigravity", problem: "unexpected `agy usage` response")]
+    }
+    return groups.map { g in
+        let name = g["name"] as? String ?? "Antigravity"
+        let desc = (g["description"] as? String)?
+            .replacingOccurrences(of: "Models within this group: ", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        var s = Slot(name: name, subtitle: desc?.isEmpty == false ? desc : nil)
+        for b in g["buckets"] as? [[String: Any]] ?? [] {
+            let used = (b["remaining_fraction"] as? Double).map { max(0, min(100, ((1 - $0) * 100).rounded())) }
+            let rawReset = parseDate(b["reset_time"])
+            // Unstarted buckets report the Unix epoch (1970-01-01T00:00:00Z).
+            let resetsAt = rawReset.flatMap { $0.timeIntervalSince1970 > 86400 ? $0 : nil }
+            let window = UsageWindow(pct: used, resetsAt: resetsAt)
+            switch b["window"] as? String {
+            case "5h": s.fiveHour = window
+            case "weekly": s.sevenDay = window
+            default: break
+            }
+        }
+        return s
+    }
+}
+
 @MainActor
 final class AccountsStore: ObservableObject {
     @Published var slots: [Slot] = []
@@ -271,6 +322,7 @@ final class AccountsStore: ObservableObject {
     @Published var switchedTo: String?
     @Published var updatedAt: Date?
     @Published var codex: Slot?
+    @Published var antigravity: [Slot] = []
     private var emailByToken: [String: String] = [:]
     private var timer: Timer?
     private var retryAt: Date?
@@ -372,6 +424,12 @@ final class AccountsStore: ObservableObject {
             c = Slot(name: codex?.name ?? "Codex", problem: error.localizedDescription)
         }
         codex = keepingNumbers(c, codex)
+        let agy = await loadAntigravity(cacheMaxAge: cacheMaxAge)
+        if agy.count == 1, let p = agy[0].problem, !antigravity.isEmpty, antigravity.allSatisfy({ $0.problem == nil }) {
+            message = "Antigravity: \(p). Showing the last numbers."
+        } else {
+            antigravity = agy
+        }
         updatedAt = Date()
     }
 
@@ -499,6 +557,17 @@ struct AccountsView: View {
                 }
             }
 
+            if !store.antigravity.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    sectionHeader("Antigravity", icon: "sparkles", tint: antigravityPurple, detail: "logged in")
+                    LazyVGrid(columns: grid, spacing: 12) {
+                        ForEach(store.antigravity) { s in
+                            AccountCard(slot: s, tint: antigravityPurple, isActive: true, isSwitching: false, onSwitch: nil)
+                        }
+                    }
+                }
+            }
+
             if let d = store.updatedAt {
                 (Text("Checked ") + Text(d, style: .relative) + Text(" ago"))
                     .font(mono(10)).foregroundStyle(.tertiary)
@@ -536,6 +605,8 @@ struct AccountCard: View {
                         }
                         if let e = slot.email, e != slot.name {
                             Text(e).font(mono(10)).foregroundStyle(.secondary).lineLimit(1)
+                        } else if let sub = slot.subtitle {
+                            Text(sub).font(mono(10)).foregroundStyle(.secondary).lineLimit(1).help(sub)
                         }
                     }
                 }

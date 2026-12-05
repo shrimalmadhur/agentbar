@@ -16,8 +16,6 @@ struct GraphNode: Identifiable {
     var children: [GraphNode] = []
 }
 
-func brand(_ k: Kind) -> Color { k == .codex ? codexBlue : k == .claude ? claudeOrange : .secondary }
-
 /// Workspace → agents → the subagents and commands each started. A task whose
 /// parent isn't on this page (e.g. a command under a Codex process, which
 /// records no thread) hangs off the workspace.
@@ -207,7 +205,7 @@ struct GraphNodeView: View {
     @ViewBuilder var icon: some View {
         switch node.role {
         case .workspace: Image(systemName: "folder.fill")
-        case .agent: Image(systemName: node.kind == .codex ? "terminal.fill" : "sparkle")
+        case .agent: Image(systemName: kindIcon(node.kind))
         case .subagent: Image(systemName: "person.2.fill")
         case .command: Image(systemName: "chevron.left.forwardslash.chevron.right")
         }
@@ -332,7 +330,7 @@ struct WorkspacePage: View {
                 HStack(spacing: 10) {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(brand(a.kind).opacity(0.16))
-                        .overlay(Image(systemName: a.kind == .codex ? "terminal.fill" : "sparkle")
+                        .overlay(Image(systemName: kindIcon(a.kind))
                             .font(.system(size: 12, weight: .semibold)).foregroundStyle(brand(a.kind)))
                         .frame(width: 28, height: 28)
                     VStack(alignment: .leading, spacing: 1) {
