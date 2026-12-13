@@ -713,6 +713,8 @@ struct UsageDashboard: View {
     @State private var end = Date()
     @State private var breakdown = "Agents"
     @State private var grouping = "Daily"
+    @State private var hoveredPeriod: String?
+    @State private var pointer = CGPoint.zero
     @State private var selected = "All agents"
     @State private var cost = true
     @State private var report: UsageReport?
@@ -876,6 +878,7 @@ struct UsageDashboard: View {
                                     y: .value(cost ? "USD" : "Tokens", cost ? row.totalCost : Double(row.totalTokens)),
                                     width: .ratio(lower == finalPeriod.start ? 0.14 : 0.75))
                                 .foregroundStyle(color(row.agent))
+                                .opacity(hoveredPeriod == nil || hoveredPeriod == period.period ? 1 : 0.45)
                                 .accessibilityLabel("\(period.period), \(name(row.agent))")
                         }
                     }
@@ -888,6 +891,42 @@ struct UsageDashboard: View {
             AxisGridLine()
             AxisValueLabel(format: Decimal.FormatStyle.number.notation(.compactName))
         } }
+        .chartOverlay { proxy in
+            GeometryReader { geometry in
+                if let anchor = proxy.plotFrame {
+                    let plot = geometry[anchor]
+                    Color.clear.contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            guard case .active(let point) = phase, plot.contains(point),
+                                  let date: Date = proxy.value(atX: point.x - plot.minX)
+                            else { hoveredPeriod = nil; return }
+                            pointer = point
+                            let start = calendar.dateInterval(of: component, for: date)!.start
+                            let key = String(start.formatted(format).prefix(component == .month ? 7 : 10))
+                            hoveredPeriod = periods.first { $0.period == key }?.agents.contains {
+                                all || selected == $0.agent
+                            } == true ? key : nil
+                        }
+                    if let period = periods.first(where: { $0.period == hoveredPeriod }) {
+                        let items = period.agents.filter { all || selected == $0.agent }
+                        if !items.isEmpty {
+                            let point = pointer
+                            periodDetails(period.period, items)
+                                .visualEffect { content, tooltip in
+                                    let size = tooltip.size
+                                    let right = point.x + 12
+                                    let left = point.x - size.width - 12
+                                    let x = right + size.width <= plot.maxX ? right : max(plot.minX, left)
+                                    let y = max(plot.minY, min(point.y - size.height / 2, plot.maxY - size.height))
+                                    return content.offset(x: x, y: y)
+                                }
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
+            }
+        }
+        .onDisappear { hoveredPeriod = nil }
         .frame(height: 145)
         Divider()
         HStack {
@@ -913,6 +952,32 @@ struct UsageDashboard: View {
         Text(missing.isEmpty ? "Estimated API cost • Local ccusage data" :
             "* Estimated cost excludes models without pricing. Their tokens are included.")
             .font(.caption).foregroundStyle(.secondary)
+    }
+
+    private func periodDetails(_ period: String, _ items: [UsageReport.Row]) -> some View {
+        Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 6) {
+            GridRow {
+                Text(grouping == "Weekly" ? "Week of \(period)" : period).gridColumnAlignment(.leading)
+                Text("Tokens")
+                Text("Est. USD")
+            }.foregroundStyle(.secondary)
+            ForEach(items, id: \.agent) { row in
+                GridRow {
+                    Text(name(row.agent)).foregroundStyle(color(row.agent))
+                    Text(row.totalTokens.formatted())
+                    Text(money(row.totalCost))
+                }
+            }
+            if items.count > 1 {
+                GridRow {
+                    Text("Total")
+                    Text(items.reduce(0) { $0 + $1.totalTokens }.formatted())
+                    Text(money(items.reduce(0) { $0 + $1.totalCost }))
+                }.fontWeight(.bold)
+            }
+        }
+        .font(.system(size: 12).monospacedDigit())
+        .padding(12).surface().shadow(color: .black.opacity(0.35), radius: 6, y: 3)
     }
 
     private func metric(_ title: String, _ value: String) -> some View {
@@ -995,6 +1060,8 @@ struct UsageDashboard: View {
                                 }
                             }
                     }.frame(minWidth: 32).frame(height: 6)
+                        .padding(.vertical, 8).contentShape(Rectangle())
+                        .help("\(entry.tokens.formatted()) tokens · \(entry.dollars.map(money) ?? "No price")")
                     Text(value(entry) < 0 ? "—" : share > 0 && share < 0.001 ? "<0.1%" :
                             share.formatted(.percent.precision(.fractionLength(1))))
                         .foregroundStyle(.secondary).frame(width: 54, alignment: .trailing)
