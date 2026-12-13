@@ -1,5 +1,5 @@
 #!/bin/sh
-# Starts multi-repo features for AgentBar's Features page. Agents run in herdr.
+# Starts multi-repo features from the command line. Agents run in herdr.
 #
 #   agentbar-feature lead <workspace> <feature>
 #       Refreshes the workspace's read-only checkouts of origin/main and

@@ -194,7 +194,7 @@ struct GraphNodeView: View {
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(LinearGradient(colors: [.white.opacity(0.09), .white.opacity(0.04)], startPoint: .top, endPoint: .bottom))
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(white: 0.11)))
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Chrome.surface))
                 .shadow(color: node.glow ? node.accent.opacity(0.45) : .black.opacity(0.35), radius: node.glow ? 14 : 6, y: node.glow ? 0 : 3)
         )
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -243,10 +243,10 @@ struct WorkspacePage: View {
                     summary(w)
                     section("Activity") {
                         ScrollView(.horizontal) { AgentGraph(root: graph(w), width: geo.size.width - 56) }
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .fill(LinearGradient(colors: palette.canvas, startPoint: .topLeading, endPoint: .bottomTrailing)))
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Chrome.hairline))
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Chrome.hairline))
                     }
                     section("Agents") {
                         VStack(spacing: 10) {
@@ -279,7 +279,7 @@ struct WorkspacePage: View {
                 .padding(.vertical, 22)
             }
         }
-        .navigationTitle(w.title)
+        .navigationTitle("Workspace")
         .navigationSubtitle(w.branch ?? "")
     }
 
@@ -291,22 +291,27 @@ struct WorkspacePage: View {
         case .working: ("Working", workingColor)
         case .idle: (w.isStale ? "Stale" : "Idle", .secondary)
         }
-        return HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Circle().fill(tint).frame(width: 7, height: 7)
-                Text(label).font(.system(size: 13, weight: .semibold))
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(w.title).font(.system(size: 21, weight: .bold)).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button { w.target.open() } label: { Label("Open in \(w.target.appName)", systemImage: "arrow.up.forward.app") }
+                    .buttonStyle(.borderedProminent)
             }
-            .foregroundStyle(tint)
-            AgeChip(createdAt: w.createdAt)
-            SourceBadge(source: w.source)
-            Spacer()
-            stat(w.agents.count, "agent", brand(w.lead?.kind ?? .claude))
-            stat(subs, "subagent", palette.subagent)
-            stat(cmds, "command", palette.command)
-            Button { w.target.open() } label: { Label("Open in \(w.target.appName)", systemImage: "arrow.up.forward.app") }
-                .buttonStyle(.bordered)
-                .padding(.leading, 6)
-        }
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Circle().fill(tint).frame(width: 7, height: 7)
+                    Text(label).font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(tint)
+                AgeChip(createdAt: w.createdAt)
+                SourceBadge(source: w.source)
+                Spacer()
+                stat(w.agents.count, "agent", brand(w.lead?.kind ?? .claude))
+                stat(subs, "subagent", palette.subagent)
+                stat(cmds, "command", palette.command)
+            }
+        }.padding(16).surface(tint: repoColor(repoKey(w)))
     }
 
     func stat(_ n: Int, _ noun: String, _ tint: Color) -> some View {
@@ -319,7 +324,7 @@ struct WorkspacePage: View {
 
     func section<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).sectionLabel()
+            Text(title).font(.system(size: 16, weight: .semibold))
             content()
         }
     }
@@ -328,16 +333,22 @@ struct WorkspacePage: View {
         Panel {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(brand(a.kind).opacity(0.16))
                         .overlay(Image(systemName: kindIcon(a.kind))
                             .font(.system(size: 12, weight: .semibold)).foregroundStyle(brand(a.kind)))
                         .frame(width: 28, height: 28)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(a.title).font(.headline).lineLimit(1)
-                        SourceBadge(source: a.source)
+                        HStack {
+                            SourceBadge(source: a.source)
+                            if let label = a.rexLabel { Text(label).font(.caption).foregroundStyle(.secondary) }
+                        }
                     }
                     Spacer()
+                    if a.rexSession != nil && workspace.lead?.id != a.id {
+                        Button("Open in Rex") { Target(workspace, a).open() }
+                    }
                     StatusPill(status: a.status, label: a.label, since: a.since)
                 }
                 if let d = a.detail { Text(d).foregroundStyle(needsColor).textSelection(.enabled) }

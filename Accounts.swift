@@ -1,3 +1,4 @@
+import Charts
 import Foundation
 import SwiftUI
 
@@ -314,6 +315,7 @@ func loadAntigravity(cacheMaxAge: TimeInterval) async -> [Slot] {
 
 @MainActor
 final class AccountsStore: ObservableObject {
+    @Published var reportRefresh = 0
     @Published var slots: [Slot] = []
     @Published var active: String?
     @Published var message: String?
@@ -374,6 +376,7 @@ final class AccountsStore: ObservableObject {
 
     /// `force` (the Refresh button) skips the saved usage and asks the server.
     func reload(force: Bool = false) async {
+        reportRefresh += 1
         let cacheMaxAge = force ? 0 : maxAge
         guard !loading else { return }
         loading = true
@@ -514,7 +517,7 @@ struct Ring: View {
 
 struct AccountsView: View {
     @ObservedObject var store: AccountsStore
-    private let grid = [GridItem(.adaptive(minimum: 340), spacing: 12, alignment: .top)]
+    private let grid = [GridItem(.adaptive(minimum: 380), spacing: 14, alignment: .top)]
 
     var body: some View {
         ScrollView { content }
@@ -531,88 +534,67 @@ struct AccountsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            VStack(alignment: .leading, spacing: 10) {
-                sectionHeader("Claude Code", icon: "sparkle", tint: claudeOrange,
-                              detail: "\(store.slots.count) accounts")
-                if store.slots.isEmpty && !store.loading {
-                    Text("No saved accounts yet. Log in with `claude`, then click Save Current Login.")
-                        .foregroundStyle(.secondary)
-                }
-                LazyVGrid(columns: grid, spacing: 12) {
-                    ForEach(store.slots) { s in
-                        AccountCard(slot: s, tint: claudeOrange, isActive: s.name == store.active,
-                                    isSwitching: s.name == store.switching) {
-                            Task { await store.switchTo(s.name) }
-                        }
+            if store.slots.isEmpty && !store.loading {
+                Text("No saved Claude Code accounts yet. Log in with `claude`, then click Save Current Login.")
+                    .foregroundStyle(.secondary)
+            }
+            LazyVGrid(columns: grid, spacing: 14) {
+                ForEach(store.slots) { s in
+                    AccountCard(slot: s, provider: .claude, isActive: s.name == store.active,
+                                isSwitching: s.name == store.switching) {
+                        Task { await store.switchTo(s.name) }
                     }
+                }
+                if let c = store.codex {
+                    AccountCard(slot: c, provider: .codex, isActive: true, isSwitching: false, onSwitch: nil)
+                }
+                ForEach(store.antigravity) { s in
+                    AccountCard(slot: s, provider: .antigravity, isActive: true, isSwitching: false, onSwitch: nil)
                 }
             }
 
-            if let c = store.codex {
-                VStack(alignment: .leading, spacing: 10) {
-                    sectionHeader("Codex", icon: "terminal.fill", tint: codexBlue, detail: "logged in")
-                    LazyVGrid(columns: grid, spacing: 12) {
-                        AccountCard(slot: c, tint: codexBlue, isActive: true, isSwitching: false, onSwitch: nil)
-                    }
-                }
-            }
-
-            if !store.antigravity.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    sectionHeader("Antigravity", icon: "sparkles", tint: antigravityPurple, detail: "logged in")
-                    LazyVGrid(columns: grid, spacing: 12) {
-                        ForEach(store.antigravity) { s in
-                            AccountCard(slot: s, tint: antigravityPurple, isActive: true, isSwitching: false, onSwitch: nil)
-                        }
-                    }
-                }
-            }
+            UsageDashboard(refresh: store.reportRefresh)
 
             if let d = store.updatedAt {
-                (Text("Checked ") + Text(d, style: .relative) + Text(" ago"))
+                Text("Checked \(Text(d, style: .relative)) ago")
                     .font(mono(10)).foregroundStyle(.tertiary)
             }
         }
         .padding(20)
     }
-
-    func sectionHeader(_ title: String, icon: String, tint: Color, detail: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon).font(.system(size: 11)).foregroundStyle(tint)
-            Text(title).sectionLabel()
-            Text(detail).font(mono(11)).foregroundStyle(.tertiary)
-        }
-    }
 }
 
 struct AccountCard: View {
     let slot: Slot
-    let tint: Color
+    let provider: Kind
     let isActive: Bool
     let isSwitching: Bool
     let onSwitch: (() -> Void)?
     @State private var hovering = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Avatar(seed: slot.email ?? slot.name)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(slot.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    HStack(spacing: 6) {
-                        if let t = slot.tier {
-                            Text(t).font(mono(10, .medium)).foregroundStyle(tint)
-                        }
-                        if let e = slot.email, e != slot.name {
-                            Text(e).font(mono(10)).foregroundStyle(.secondary).lineLimit(1)
-                        } else if let sub = slot.subtitle {
-                            Text(sub).font(mono(10)).foregroundStyle(.secondary).lineLimit(1).help(sub)
-                        }
-                    }
+        let tint = brand(provider)
+        let name = provider == .claude ? "Claude Code" : provider == .codex ? "Codex" : "Antigravity"
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: kindIcon(provider)).frame(width: 16)
+                Text(name).fontWeight(.semibold)
+                if let tier = slot.tier {
+                    Text(tier).font(.caption).padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(tint.opacity(0.12), in: Capsule())
                 }
-                Spacer(minLength: 4)
+                Spacer()
                 trailing
             }
+            .foregroundStyle(tint).frame(height: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(slot.name).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                    .truncationMode(.middle).help(slot.name)
+                if let detail = slot.subtitle ?? slot.email, detail != slot.name {
+                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(detail)
+                }
+            }.frame(height: 36, alignment: .leading)
+            Divider()
             if let p = slot.problem {
                 Label(p, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
@@ -624,8 +606,9 @@ struct AccountCard: View {
                 }
             }
         }
-        .padding(12)
-        .surface(hovering: hovering && !isActive, border: isActive ? tint.opacity(0.6) : Chrome.hairline)
+        .padding(16)
+        .surface(hovering: hovering && !isActive, border: isActive ? tint.opacity(0.35) : Chrome.hairline,
+                 tint: isActive ? tint : nil)
         .contentShape(Rectangle())
         .onTapGesture { if !isActive && !isSwitching { onSwitch?() } }
         .onHover { hovering = $0 }
@@ -637,8 +620,10 @@ struct AccountCard: View {
         } else if isActive {
             HStack(spacing: 5) {
                 Circle().fill(workingColor).frame(width: 6, height: 6)
-                Text("active").font(mono(10))
+                Text("Active").font(.system(size: 11, weight: .medium))
             }
+            .fixedSize().padding(.horizontal, 8).padding(.vertical, 4)
+            .background(workingColor.opacity(0.12), in: Capsule())
             .foregroundStyle(workingColor)
         } else if onSwitch != nil {
             Text("Switch")
@@ -658,14 +643,14 @@ struct UsageGauge: View {
         HStack(spacing: 8) {
             ZStack {
                 Ring(pct: window.pct, color: severity(window.pct), width: 4.5)
-                Text(window.pct.map { "\(Int($0))" } ?? "–")
+                Text(window.pct.map { "\(Int($0))%" } ?? "–")
                     .font(.system(size: 11, weight: .bold, design: .rounded).monospacedDigit())
             }
-            .frame(width: 38, height: 38)
+            .frame(width: 44, height: 44)
             .animation(.spring(duration: 0.6), value: window.pct)
             VStack(alignment: .leading, spacing: 1) {
-                Text(label).font(.system(size: 11, weight: .semibold))
-                Text(resetText(window.resetsAt)).font(mono(10)).foregroundStyle(.secondary)
+                Text(label).font(.system(size: 12, weight: .semibold))
+                Text(resetText(window.resetsAt)).font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }
@@ -673,18 +658,358 @@ struct UsageGauge: View {
     }
 }
 
-struct Avatar: View {
-    let seed: String
+// MARK: Local usage history
+
+struct UsageReport: Decodable {
+    struct Period: Decodable {
+        let period: String
+        let agents: [Row]
+    }
+    struct Row: Decodable {
+        let agent: String
+        let period: String?
+        let totalTokens, cacheReadTokens: Int
+        let totalCost: Double
+        let modelBreakdowns: [Model]
+    }
+    struct Model: Decodable {
+        let modelName: String
+        let inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens: Int
+        let cost: Double
+        var tokens: Int { inputTokens + outputTokens + cacheCreationTokens + cacheReadTokens }
+    }
+    struct Totals: Decodable { let unpricedModels: [String]? }
+    let daily, weekly, monthly: [Period]
+    let session: [Row]
+    let totals: Totals
+
+    static func load(since: String?, until: String?) throws -> (UsageReport, String) {
+        guard let bin = Bundle.main.path(forAuxiliaryExecutable: "ccusage") else {
+            throw Failure("Rebuild AgentBar to include ccusage.")
+        }
+        // A skipped source can still produce a successful, partial report.
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let log = try FileHandle(forWritingTo: file)
+        defer { try? log.close() }
+        var args = ["daily", "--json", "--by-agent", "--sections", "daily,weekly,monthly,session",
+                    "--timezone", TimeZone.current.identifier]
+        if let since { args += ["--since", since] }
+        if let until { args += ["--until", until] }
+        let data = run(bin, args, stderr: log)
+        let warning = try String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data else { throw Failure(warning.isEmpty ? "Couldn’t run ccusage." : warning) }
+        return (try JSONDecoder().decode(UsageReport.self, from: data), warning)
+    }
+}
+
+struct UsageDashboard: View {
+    let refresh: Int
+    @State private var range = "7D"
+    @State private var count = 2
+    @State private var unit: Calendar.Component = .month
+    @State private var start = Calendar.current.date(byAdding: .day, value: -29, to: Date())!
+    @State private var end = Date()
+    @State private var breakdown = "Agents"
+    @State private var grouping = "Daily"
+    @State private var selected = "All agents"
+    @State private var cost = true
+    @State private var report: UsageReport?
+    @State private var warning = ""
+
+    private func name(_ agent: String) -> String {
+        ["claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"][agent] ?? agent.capitalized
+    }
+
+    private func color(_ agent: String) -> Color {
+        switch agent {
+        case "claude": claudeOrange
+        case "codex": codexBlue
+        case "antigravity": antigravityPurple
+        default: [.mint, .yellow, .pink, .cyan][agent.utf8.reduce(0) { $0 + Int($1) } % 4]
+        }
+    }
+
+    private var calendar: Calendar {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = .current
+        return calendar
+    }
+
+    // ccusage --last counts the current period and cannot be combined with --sections.
+    private func firstDay(today: Date) -> Date? {
+        let period: Calendar.Component
+        let length: Int
+        switch range {
+        case "All Time": return nil
+        case "Custom dates": return calendar.startOfDay(for: start)
+        case "Last N": (period, length) = (unit, min(9999, max(1, count)))
+        case "Last 2 months": (period, length) = (.month, 2)
+        case "This month": (period, length) = (.month, 1)
+        case "30D": (period, length) = (.day, 30)
+        case "7D": (period, length) = (.day, 7)
+        default: return today
+        }
+        let current = calendar.dateInterval(of: period, for: today)!.start
+        return calendar.date(byAdding: period, value: 1 - length, to: current)
+    }
+
+    private var format: Date.ISO8601FormatStyle {
+        Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
+    }
 
     var body: some View {
-        // Sum of scalars, not hashValue: Swift randomizes hashValue per launch.
-        let palette: [Color] = [.blue, .purple, .pink, .teal, .indigo, .mint, .cyan, .brown]
-        let c = palette[seed.unicodeScalars.reduce(0) { $0 + Int($1.value) } % palette.count]
-        Circle()
-            .fill(c.gradient)
-            .overlay(Text(seed.prefix(1).uppercased())
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white))
-            .frame(width: 30, height: 30)
+        let today = calendar.startOfDay(for: Date())
+        let since = firstDay(today: today)?.formatted(format)
+        let until = range == "Custom dates" ? end.formatted(format) : nil
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Usage on this Mac", systemImage: "chart.bar.fill").font(.headline)
+                Spacer()
+                Picker("Period", selection: $range) {
+                    ForEach(["Today", "7D", "30D", "This month", "Last 2 months", "All Time",
+                             "Last N", "Custom dates"], id: \.self) { Text($0) }
+                }.labelsHidden().fixedSize()
+            }
+            if range == "Custom dates" {
+                HStack {
+                    DatePicker("From", selection: $start, in: ...end, displayedComponents: .date)
+                    DatePicker("Through", selection: $end, in: start...Date(), displayedComponents: .date)
+                }
+            } else {
+                HStack {
+                    if range == "Last N" {
+                        Text("Last")
+                        TextField("Count", value: $count, format: .number).frame(width: 56)
+                            .onChange(of: count) { _, n in count = min(9999, max(1, n)) }
+                        Picker("Unit", selection: $unit) {
+                            Text("Days").tag(Calendar.Component.day)
+                            Text("Weeks").tag(Calendar.Component.weekOfYear)
+                            Text("Months").tag(Calendar.Component.month)
+                        }.labelsHidden().fixedSize()
+                    }
+                    Spacer()
+                    if let first = since ?? report?.daily.first?.period {
+                        Text("\(first) – \(today.formatted(format))").font(mono(11)).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if !warning.isEmpty {
+                Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.yellow)
+            }
+            if let report {
+                if report.daily.isEmpty {
+                    Text("No local usage in this period.").foregroundStyle(.secondary)
+                } else {
+                    overview(report, since: since ?? report.daily.first!.period, until: until ?? today.formatted(format))
+                }
+            } else if warning.isEmpty {
+                ProgressView("Reading local usage…").controlSize(.small)
+            }
+        }
+        .padding(16).surface()
+        .task(id: "\(refresh)-\(range)-\(since ?? "all")-\(until ?? today.formatted(format))") {
+            warning = ""
+            report = nil
+            do {
+                let result = try await Task.detached(priority: .utility) {
+                    try UsageReport.load(since: since, until: until)
+                }.value
+                guard !Task.isCancelled else { return }
+                (report, warning) = result
+                if !result.0.daily.contains(where: { $0.agents.contains { $0.agent == selected } }) {
+                    selected = "All agents"
+                }
+            } catch {
+                if !Task.isCancelled { warning = error.localizedDescription }
+            }
+        }
+    }
+
+    private func money(_ value: Double) -> String { value.formatted(.currency(code: "USD")) }
+    private func compact(_ value: Int) -> String { value.formatted(.number.notation(.compactName).precision(.significantDigits(1...3))) }
+
+    @ViewBuilder private func overview(_ report: UsageReport, since: String, until: String) -> some View {
+        let all = selected == "All agents"
+        let daily = report.daily.flatMap(\.agents)
+        let agents = Set(daily.map(\.agent)).sorted()
+        let rows = daily.filter { all || $0.agent == selected }
+        let sessions = report.session.filter { all || $0.agent == selected }
+        let total = rows.reduce(0) { $0 + $1.totalTokens }
+        let dollars = rows.reduce(0.0) { $0 + $1.totalCost }
+        let models = Set(rows.flatMap(\.modelBreakdowns).map(\.modelName))
+        let missing = Set(report.totals.unpricedModels ?? []).intersection(models)
+        HStack {
+            Picker("Agent", selection: $selected) {
+                Text("All agents").tag("All agents")
+                ForEach(agents, id: \.self) { Text(name($0)).tag($0) }
+            }.labelsHidden().fixedSize()
+            Spacer()
+            Picker("Group by", selection: $grouping) {
+                ForEach(["Daily", "Weekly", "Monthly"], id: \.self) { Text($0) }
+            }.labelsHidden().fixedSize()
+            Picker("Measure", selection: $cost) {
+                Text("Cost").tag(true)
+                Text("Tokens").tag(false)
+            }.labelsHidden().pickerStyle(.segmented).fixedSize()
+        }
+        HStack {
+            metric(missing.isEmpty ? "Est. cost" : "Est. cost*", money(dollars))
+            metric("Tokens", compact(total))
+            metric("Sessions", sessions.count.formatted())
+            metric("Cache reads", compact(rows.reduce(0) { $0 + $1.cacheReadTokens }))
+        }
+        let periods = grouping == "Monthly" ? report.monthly : grouping == "Weekly" ? report.weekly : report.daily
+        let component: Calendar.Component = grouping == "Monthly" ? .month : grouping == "Weekly" ? .weekOfYear : .day
+        let first = (try? format.parse(since)) ?? Date()
+        let last = (try? format.parse(until)) ?? Date()
+        let lower = calendar.dateInterval(of: component, for: first)!.start
+        let finalPeriod = calendar.dateInterval(of: component, for: last)!
+        Chart {
+            ForEach(periods, id: \.period) { period in
+                let key = grouping == "Monthly" ? period.period + "-01" : period.period
+                if let date = try? format.parse(key) {
+                    ForEach(period.agents, id: \.agent) { row in
+                        if all || selected == row.agent {
+                            BarMark(x: .value("Period", date, unit: component, calendar: calendar),
+                                    y: .value(cost ? "USD" : "Tokens", cost ? row.totalCost : Double(row.totalTokens)),
+                                    width: .ratio(lower == finalPeriod.start ? 0.14 : 0.75))
+                                .foregroundStyle(color(row.agent))
+                                .accessibilityLabel("\(period.period), \(name(row.agent))")
+                        }
+                    }
+                }
+            }
+        }
+        .chartXScale(domain: lower...finalPeriod.end)
+        .chartXAxis { AxisMarks(values: .automatic(desiredCount: 6)) }
+        .chartYAxis { AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) {
+            AxisGridLine()
+            AxisValueLabel(format: Decimal.FormatStyle.number.notation(.compactName))
+        } }
+        .frame(height: 145)
+        Divider()
+        HStack {
+            Picker("Breakdown", selection: $breakdown) {
+                ForEach(["Agents", "Models", "Sessions"], id: \.self) { Text($0) }
+            }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            Spacer()
+            if all && breakdown != "Agents" {
+                ViewThatFits {
+                    HStack(spacing: 12) {
+                        ForEach(agents, id: \.self) { agent in
+                            HStack(spacing: 5) {
+                                Circle().fill(color(agent)).frame(width: 7, height: 7)
+                                Text(name(agent)).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }.fixedSize()
+                    EmptyView()
+                }
+            }
+        }
+        usageTable(rows, sessions: sessions, missing: missing, total: cost ? dollars : Double(total))
+        Text(missing.isEmpty ? "Estimated API cost • Local ccusage data" :
+            "* Estimated cost excludes models without pricing. Their tokens are included.")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+
+    private func metric(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).sectionLabel()
+            Text(value).font(.system(size: 21, weight: .semibold, design: .rounded))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+        }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Chrome.background.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private struct Entry {
+        let agent, title: String
+        let tokens: Int
+        let dollars: Double?
+        var sessionCount: Int? = nil
+    }
+
+    private func usageTable(_ rows: [UsageReport.Row], sessions: [UsageReport.Row],
+                            missing: Set<String>, total: Double) -> some View {
+        var entries: [Entry] = []
+        if breakdown == "Sessions" {
+            entries = sessions.map { row in
+                Entry(agent: row.agent, title: row.period ?? name(row.agent),
+                      tokens: row.totalTokens, dollars: row.totalCost)
+            }
+        } else {
+            for (agent, group) in Dictionary(grouping: rows, by: \.agent) {
+                let tokens = group.reduce(0) { $0 + $1.totalTokens }
+                if breakdown == "Agents" {
+                    entries.append(Entry(agent: agent, title: name(agent), tokens: tokens,
+                                         dollars: group.reduce(0) { $0 + $1.totalCost },
+                                         sessionCount: sessions.filter { $0.agent == agent }.count))
+                } else {
+                    let models = group.flatMap(\.modelBreakdowns)
+                    for (model, parts) in Dictionary(grouping: models, by: \.modelName) {
+                        entries.append(Entry(agent: agent, title: model, tokens: parts.reduce(0) { $0 + $1.tokens },
+                                             dollars: missing.contains(model) ? nil : parts.reduce(0) { $0 + $1.cost }))
+                    }
+                    let extra = tokens - models.reduce(0) { $0 + $1.tokens }
+                    if extra > 0 {
+                        entries.append(Entry(agent: agent, title: "Unattributed tokens", tokens: extra, dollars: nil))
+                    }
+                }
+            }
+        }
+        func value(_ entry: Entry) -> Double { cost ? (entry.dollars ?? -1) : Double(entry.tokens) }
+        let ranked = entries.sorted { value($0) == value($1) ? $0.title < $1.title : value($0) > value($1) }
+        return LazyVStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text(breakdown)
+                Spacer()
+                Text(cost ? "Cost share" : "Token share")
+                Text("Tokens").frame(width: 78, alignment: .trailing)
+                Text("Est. USD").frame(width: 94, alignment: .trailing)
+            }
+            .sectionLabel().padding(.horizontal, 12).padding(.vertical, 8).background(Chrome.raised)
+            ForEach(ranked.indices, id: \.self) { i in
+                let entry = ranked[i]
+                let tint = color(entry.agent)
+                let share = total > 0 ? value(entry) / total : 0
+                HStack(spacing: 12) {
+                    HStack(spacing: 8) {
+                        Circle().fill(tint).frame(width: 8, height: 8).help(name(entry.agent))
+                        if let n = entry.sessionCount {
+                            Button(entry.title) { selected = selected == entry.agent ? "All agents" : entry.agent }
+                                .buttonStyle(.plain).fontWeight(.medium)
+                            Text("\(n) sessions").foregroundStyle(.secondary).font(.caption)
+                        } else {
+                            Text(entry.title).font(.system(size: 12, weight: .medium))
+                                .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                                .help("\(name(entry.agent)) · \(entry.title)")
+                        }
+                    }.frame(maxWidth: 260, alignment: .leading).layoutPriority(1)
+                    GeometryReader { bar in
+                        Capsule().fill(Chrome.selected)
+                            .overlay(alignment: .leading) {
+                                if share > 0 {
+                                    Capsule().fill(tint).frame(width: max(2, bar.size.width * min(1, share)))
+                                }
+                            }
+                    }.frame(minWidth: 32).frame(height: 6)
+                    Text(value(entry) < 0 ? "—" : share > 0 && share < 0.001 ? "<0.1%" :
+                            share.formatted(.percent.precision(.fractionLength(1))))
+                        .foregroundStyle(.secondary).frame(width: 54, alignment: .trailing)
+                    Text(compact(entry.tokens)).frame(width: 78, alignment: .trailing)
+                        .foregroundStyle(cost ? Color.secondary : Color.primary).help(entry.tokens.formatted())
+                    Text(entry.dollars.map(money) ?? (entry.title == "Unattributed tokens" ? "—" : "Unpriced"))
+                        .foregroundStyle(cost && entry.dollars != nil ? Color.primary : Color.secondary)
+                        .frame(width: 94, alignment: .trailing)
+                }
+                .font(.system(size: 12).monospacedDigit())
+                .padding(.horizontal, 12).frame(minHeight: 34)
+                .background(i.isMultiple(of: 2) ? Color.clear : Color.white.opacity(0.025))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Chrome.hairline))
     }
 }

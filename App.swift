@@ -1,12 +1,6 @@
 import SwiftUI
 import UserNotifications
 
-// AgentBar: a window with an Agents page (what every coding agent on this Mac
-// is doing), a Features page (features that span repos: a lead agent plans,
-// then one agent per repo builds), and an Accounts page (Claude Code account
-// switching and usage), plus a menu bar icon that brings the window up, and a
-// notification when an agent starts needing you.
-
 struct Failure: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
@@ -30,30 +24,31 @@ let antigravityPurple = Color(red: 0.64, green: 0.48, blue: 0.96)
 func rgb(_ r: Double, _ g: Double, _ b: Double) -> Color { Color(red: r, green: g, blue: b) }
 func hex(_ v: Int) -> Color { rgb(Double(v >> 16 & 0xFF) / 255, Double(v >> 8 & 0xFF) / 255, Double(v & 0xFF) / 255) }
 
-/// The window's colors, taken from Conductor's dark UI. AgentBar is always dark.
 enum Chrome {
-    static let background = hex(0x191513)
-    static let sidebar = hex(0x23211E)
-    static let surface = hex(0x201D1A) // cards and panels
-    static let raised = hex(0x2A2725) // text fields, hovered rows
-    static let selected = hex(0x33312E)
-    static let hairline = Color.white.opacity(0.07)
+    static let background = hex(0x101218)
+    static let sidebar = hex(0x15171F)
+    static let surface = hex(0x1B1E27)
+    static let raised = hex(0x242833)
+    static let selected = hex(0x333846)
+    static let hairline = Color.white.opacity(0.085)
 }
 
-/// Branches, paths, counts, statuses and section labels use monospace, as in
-/// herdr; names and messages use the system font, as in Conductor.
 func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { .system(size: size, weight: weight, design: .monospaced) }
 
 extension View {
-    /// A card: a flat surface, washed with `tint` if given, with a hairline border.
     func surface(hovering: Bool = false, border: Color = Chrome.hairline, tint: Color? = nil) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        return background(ZStack { shape.fill(hovering ? Chrome.raised : Chrome.surface); shape.fill((tint ?? .clear).opacity(0.09)) })
-            .overlay(shape.strokeBorder(border))
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return background {
+            shape.fill(hovering ? Chrome.raised : Chrome.surface)
+            shape.fill(LinearGradient(colors: [(tint ?? .white).opacity(tint == nil ? 0.025 : 0.09), .clear],
+                                      startPoint: .topLeading, endPoint: .bottomTrailing))
+        }
+        .overlay(shape.strokeBorder(hovering ? Color.white.opacity(0.22) : border))
     }
 
-    /// A section label: lowercase monospace, as in herdr's sidebar.
-    func sectionLabel() -> some View { font(mono(11, .medium)).foregroundStyle(.secondary).textCase(.lowercase) }
+    func sectionLabel() -> some View {
+        font(.system(size: 11, weight: .semibold)).tracking(0.7).textCase(.uppercase).foregroundStyle(.secondary)
+    }
 }
 
 /// Colors for statuses and for the kinds of work in the activity graph.
@@ -75,7 +70,7 @@ enum Theme: String, CaseIterable, Identifiable {
         case .conductor:
             Palette(working: hex(0x7FC17B), needs: hex(0xE5865F),
                     subagent: hex(0xB39DF2), command: hex(0x7DB4E8),
-                    canvas: [hex(0x1E1A17), hex(0x191513)])
+                    canvas: [hex(0x1B2130), hex(0x11141E)])
         case .aurora:
             Palette(working: rgb(0.33, 0.86, 0.76), needs: rgb(1.0, 0.50, 0.45),
                     subagent: rgb(0.67, 0.52, 1.0), command: rgb(0.35, 0.74, 1.0),
@@ -104,10 +99,10 @@ enum Theme: String, CaseIterable, Identifiable {
 var palette: Palette { (Theme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .conductor).palette }
 
 enum Page: String, CaseIterable, Identifiable {
-    case agents = "Agents", features = "Features", accounts = "Accounts"
+    case agents = "Agents", accounts = "Accounts"
     var id: Self { self }
     var icon: String {
-        switch self { case .agents: "square.grid.2x2"; case .features: "square.stack.3d.up"; case .accounts: "person.2" }
+        switch self { case .agents: "square.grid.2x2"; case .accounts: "person.2" }
     }
 }
 
@@ -116,16 +111,15 @@ struct AgentBar: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
     @StateObject private var agents = AgentsStore()
     @StateObject private var accounts = AccountsStore()
-    @StateObject private var features = FeaturesStore()
 
     var body: some Scene {
         Window("AgentBar", id: "main") {
-            MainView(agents: agents, accounts: accounts, features: features)
+            MainView(agents: agents, accounts: accounts)
                 .preferredColorScheme(.dark)
         }
-        .defaultSize(width: 920, height: 700)
+        .defaultSize(width: 1120, height: 780)
 
-        Settings { SettingsView() }
+        Settings { SettingsView().preferredColorScheme(.dark) }
     }
 }
 
@@ -133,24 +127,32 @@ struct SettingsView: View {
     @AppStorage("theme") private var theme = Theme.conductor.rawValue
 
     var body: some View {
-        Form {
-            Picker("Theme", selection: $theme) {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Appearance", systemImage: "paintpalette").font(.title2.bold())
+            Text("Status and activity colors").foregroundStyle(.secondary)
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                 ForEach(Theme.allCases) { t in
-                    HStack(spacing: 8) {
-                        HStack(spacing: 3) {
-                            ForEach(Array([t.palette.working, t.palette.subagent, t.palette.command, t.palette.needs].enumerated()),
-                                    id: \.offset) { _, c in Circle().fill(c).frame(width: 10, height: 10) }
+                    let selected = theme == t.rawValue
+                    Button { theme = t.rawValue } label: {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 4) {
+                                ForEach(Array([t.palette.working, t.palette.subagent, t.palette.command, t.palette.needs].enumerated()),
+                                        id: \.offset) { _, c in Capsule().fill(c.gradient).frame(height: 9) }
+                            }
+                            HStack {
+                                Text(t.name).fontWeight(.medium)
+                                Spacer()
+                                if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(t.palette.command) }
+                            }
                         }
-                        Text(t.name)
-                    }
-                    .tag(t.rawValue)
+                        .padding(14).surface(border: selected ? t.palette.command : Chrome.hairline,
+                                             tint: selected ? t.palette.command : nil)
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
                 }
             }
-            .pickerStyle(.radioGroup)
         }
-        .formStyle(.grouped)
-        .frame(width: 360)
-        .fixedSize()
+        .padding(22).frame(width: 400).background(Chrome.background)
     }
 }
 
@@ -191,28 +193,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 struct MainView: View {
     @ObservedObject var agents: AgentsStore
     @ObservedObject var accounts: AccountsStore
-    @ObservedObject var features: FeaturesStore
-    @State private var page: Page? = .agents
+    @State private var page: Page = .agents
     @AppStorage("theme") private var theme = Theme.conductor.rawValue
 
     var body: some View {
         NavigationSplitView {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 7) {
+                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 36, height: 36)
+                    Text("AgentBar").font(.system(size: 18, weight: .bold, design: .rounded))
+                }.padding(.bottom, 20)
                 ForEach(Page.allCases) { p in sidebarRow(p) }
                 Spacer()
-                SettingsLink { Image(systemName: "gearshape").foregroundStyle(.secondary) }
-                    .buttonStyle(.plain)
-                    .padding(10)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Agent status").sectionLabel().foregroundStyle(Color.white.opacity(0.65))
+                    ForEach([Status.needsYou, .working, .idle], id: \.self) { status in
+                        HStack(spacing: 8) {
+                            Circle().fill(color(status)).frame(width: 7, height: 7)
+                            Text(status == .working ? "Working" : status == .idle ? "Idle" : "Needs you")
+                            Spacer()
+                            Text(agents.count(status).formatted()).fontWeight(.semibold).monospacedDigit()
+                        }.font(.system(size: 12))
+                    }
+                    Divider().padding(.vertical, 4)
+                    SettingsLink { Label("Settings", systemImage: "gearshape").foregroundStyle(Color.white.opacity(0.72)) }
+                        .buttonStyle(.plain)
+                }.padding(10)
             }
-            .padding(.horizontal, 8)
-            .padding(.top, 8)
+            .padding(.horizontal, 12).padding(.vertical, 16)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .foregroundStyle(Color.white.opacity(0.92))
             .background(Chrome.sidebar)
-            .navigationSplitViewColumnWidth(min: 160, ideal: 190)
+            .environment(\.colorScheme, .dark)
+            .navigationSplitViewColumnWidth(min: 176, ideal: 196, max: 240)
         } detail: {
             detail.id(theme)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Chrome.background)
+                .background(LinearGradient(colors: [palette.command.opacity(0.055), .clear],
+                                           startPoint: .topLeading, endPoint: .center).background(Chrome.background))
+                .tint(palette.command)
                 .toolbarBackground(Chrome.background, for: .windowToolbar)
         }
     }
@@ -221,28 +240,27 @@ struct MainView: View {
         let needs = p == .agents ? agents.count(.needsYou) : 0
         return Button { page = p } label: {
             HStack(spacing: 9) {
-                Image(systemName: p.icon).frame(width: 16).foregroundStyle(.secondary)
+                Image(systemName: p.icon).symbolVariant(page == p ? .fill : .none).frame(width: 18)
                 Text(p.rawValue)
                 Spacer()
                 if needs > 0 { Text("\(needs)").font(mono(11, .semibold)).foregroundStyle(needsColor) }
             }
-            .font(.system(size: 13))
-            .padding(.horizontal, 8).padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(page == p ? Chrome.selected : .clear))
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(page == p ? palette.command : Color.white.opacity(0.72))
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(page == p ? palette.command.opacity(0.14) : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
     @ViewBuilder var detail: some View {
-        switch page ?? .agents {
+        switch page {
         case .agents:
             AgentsView(store: agents)
                 .toolbar {
                     Button { Task { await agents.refresh() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 }
-        case .features:
-            FeaturesView(store: features, agents: agents)
         case .accounts:
             AccountsView(store: accounts)
                 .navigationTitle("Accounts")

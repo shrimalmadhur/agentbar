@@ -7,6 +7,7 @@ import UserNotifications
 // The Agents tab: the coding agents running on this Mac, grouped by
 // workspace. Everything is read, nothing is written:
 //   - Conductor: its SQLite database (workspaces and their agent sessions)
+//   - Rex: local session and foreground program metadata from the Rex CLI
 //   - herdr: `herdr-core ls` (the Herdr app) and `herdr agent list` (classic herdr)
 //   - Antigravity: ~/.gemini/antigravity-cli/conversation_summaries.db and
 //     ~/.gemini/antigravity/conversation_summaries.db (sessions, subagents,
@@ -27,11 +28,12 @@ let antigravityAppDir = home + "/.gemini/antigravity"
 
 enum Kind { case claude, codex, antigravity, other }
 enum Source: String, CaseIterable {
-    case conductor = "Conductor", herdr, antigravity = "Antigravity", terminal = "Terminal", job = "Background job"
+    case conductor = "Conductor", rex = "Rex", herdr, antigravity = "Antigravity", terminal = "Terminal", job = "Background job"
 
     var tint: Color {
         switch self {
         case .conductor: hex(0x5FC9C0)
+        case .rex: hex(0x78A9FF)
         case .herdr: hex(0xE07FB8)
         case .antigravity: antigravityPurple
         case .terminal: .secondary
@@ -75,6 +77,8 @@ struct Agent: Identifiable {
     var lastMessage: String?
     var sessionID: String? // Claude Code session, Codex thread, or Antigravity conversation; tasks name it as their parent
     var herdrPane: String?
+    var rexSession: String?
+    var rexLabel: String?
     var conductorSession: String?
     var antigravitySession: String?
 }
@@ -119,13 +123,13 @@ func contains(_ dir: String, _ path: String) -> Bool { path == dir || path.hasPr
 
 // MARK: Helpers
 
-func run(_ path: String, _ args: [String]) -> Data? {
+func run(_ path: String, _ args: [String], stderr: FileHandle = .nullDevice) -> Data? {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
     let out = Pipe()
     p.standardOutput = out
-    p.standardError = FileHandle.nullDevice
+    p.standardError = stderr
     guard (try? p.run()) != nil else { return nil }
     let data = out.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
@@ -467,6 +471,55 @@ func conductorWorkspaces() throws -> [Workspace] {
 struct LocalAgent {
     var agent: Agent
     let cwd: String
+    var pid: Int32?
+}
+
+// Query the local Rex server through its CLI. Never start a server while polling.
+private let rexSocket = home + "/Library/Application Support/rex/server.sock"
+private func rex(_ args: [String]) -> [String: Any]? {
+    let bin = home + "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+    guard let data = run(bin, ["--autostart=false", "--timeout", "2s", "-S", "unix://" + rexSocket] + args)
+    else { return nil }
+    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+}
+
+func rexAgents() throws -> [Int32: LocalAgent] {
+    guard FileManager.default.fileExists(atPath: rexSocket) else { return [:] }
+    guard let sessions = rex(["ls", "--json"])?["sessions"] as? [[String: Any]]
+    else { throw Failure("Couldn’t list local Rex sessions") }
+    var result: [Int32: LocalAgent] = [:]
+    for session in sessions {
+        guard let id = session["session_id"] as? String,
+              let blocks = rex(["block", "ls", "-s", id, "--json"])?["blocks"] as? [[String: Any]]
+        else { continue }
+        for block in blocks where block["creator_name"] as? String == "com.superlogical.terminal" {
+            guard let blockID = block["block_id"] as? String else { continue }
+            let target = ["block", "call", "-s", id, "-b", blockID]
+            guard let process = rex(target + ["process"])?["foreground"] as? [String: Any],
+                  let pid = (process["pid"] as? NSNumber)?.int32Value,
+                  let cwd = process["cwd"] as? String, let program = process["name"] as? String
+            else { continue }
+            let records = rex(target + ["program_status"])?["records"] as? [[String: Any]]
+            let record = records?.first { ($0["owner"] as? [String: Any])?["pid"] as? Int32 == pid }
+            let app = record?["effective_app"] as? String ?? record?["app"] as? String ?? program
+            let agentKind = kind(app == "agy" ? "antigravity" : app)
+            guard agentKind != .other || record != nil else { continue }
+            let state = record?["state"] as? String ?? "open"
+            let status: Status = switch state {
+            case "blocked", "error": .needsYou
+            case "working": .working
+            default: .idle
+            }
+            let title = record?["title"] as? String ?? rex(target + ["title"])?["title"] as? String ?? app
+            let task = title.replacingOccurrences(of: #"^[^\p{L}\p{N}]+\s*"#, with: "", options: .regularExpression)
+            let agent = Agent(id: blockID, kind: agentKind, source: .rex, title: task.isEmpty ? app : task,
+                              status: status, label: state == "blocked" ? "needs input" : state,
+                              since: parseDate(record?["updated_at"]), detail: record?["msg"] as? String,
+                              rexSession: id, rexLabel: session["label"] as? String)
+            result[pid] = LocalAgent(agent: agent, cwd: cwd)
+        }
+    }
+    return result
 }
 
 /// The Herdr app's terminals that run an agent. Plain shells report no status.
@@ -756,6 +809,8 @@ func collect() -> Snapshot {
 
     let procs = processes()
     let claude = claudeProcesses()
+    var rexPanes: [Int32: LocalAgent] = [:]
+    do { rexPanes = try rexAgents() } catch { snap.problems.append("Rex: \(error.localizedDescription)") }
 
     var agyCLIConvs: [AntigravityConversation] = []
     do { agyCLIConvs = try antigravityConversations(in: antigravityCLIDir) }
@@ -793,7 +848,7 @@ func collect() -> Snapshot {
                       label: p.status == "busy" ? "working" : p.status, since: p.since)
         a.lastMessage = p.session.flatMap { transcriptLastMessage(cwd: p.cwd, session: $0) }
         a.sessionID = p.session
-        local.append(LocalAgent(agent: a, cwd: p.cwd))
+        local.append(LocalAgent(agent: a, cwd: p.cwd, pid: p.pid))
     }
 
     var agyPidSessions: [Int32: String] = [:]
@@ -815,7 +870,7 @@ func collect() -> Snapshot {
                       status: status, label: label, since: conv?.updatedAt ?? p.started)
         a.sessionID = conv?.id
         a.lastMessage = conv.flatMap { antigravityLastMessage(conversation: $0.id, appDirs: [antigravityCLIDir]) }
-        local.append(LocalAgent(agent: a, cwd: p.cwd))
+        local.append(LocalAgent(agent: a, cwd: p.cwd, pid: p.pid))
     }
 
     // Antigravity Desktop app native conversations (excluding CLI conversations mirrored into it).
@@ -840,13 +895,34 @@ func collect() -> Snapshot {
         }
     }
 
+    // Keep the transcript and session ID from the native CLI source. Match by
+    // PID so two panes using the same checkout remain distinct.
+    for i in local.indices where local[i].pid != nil {
+        let agent = local[i].agent
+        guard let pid = local[i].pid,
+              var pane = rexPanes.removeValue(forKey: pid) else { continue }
+        pane.agent.lastMessage = agent.lastMessage
+        pane.agent.sessionID = agent.sessionID
+        if pane.agent.label == "open" {
+            pane.agent.status = agent.status
+            pane.agent.label = agent.label
+            pane.agent.since = agent.since
+        }
+        local[i] = pane
+    }
+    local += rexPanes.values.sorted { $0.agent.id < $1.agent.id }
+
     for l in local {
-        if let i = workspaces.firstIndex(where: { contains($0.path, l.cwd) }) {
+        // A shell in a parent directory (e.g. ~/repos) must not absorb
+        // separate Rex checkouts underneath it.
+        let repo = l.agent.source == .rex ? checkout(l.cwd) : nil
+        let root = repo?.path ?? l.cwd
+        if let i = workspaces.firstIndex(where: { l.agent.source == .rex ? $0.path == root : contains($0.path, root) }) {
             workspaces[i].agents.removeAll { $0.source == .conductor && $0.status == .idle }
             workspaces[i].agents.append(l.agent)
             continue
         }
-        var w = checkout(l.cwd)
+        var w = repo ?? checkout(l.cwd)
             ?? Workspace(path: l.cwd, repo: "", name: URL(fileURLWithPath: l.cwd).lastPathComponent, source: .terminal)
         w.source = l.agent.source
         w.agents = [l.agent]
@@ -869,7 +945,8 @@ func collect() -> Snapshot {
         if let pid = task.parent,
            let i = workspaces.firstIndex(where: { w in w.agents.contains { $0.sessionID == pid } }) {
             workspaces[i].tasks.append(task)
-        } else if let i = workspaces.firstIndex(where: { contains($0.path, dir) }) {
+        } else if let i = workspaces.indices.filter({ contains(workspaces[$0].path, dir) })
+            .max(by: { workspaces[$0].path.count < workspaces[$1].path.count }) {
             workspaces[i].tasks.append(task)
         }
     }
@@ -960,20 +1037,22 @@ final class AgentsStore: ObservableObject {
 
 // MARK: Opening a workspace
 
-/// Where to take the user for an agent: its herdr pane, its Conductor
-/// workspace and chat, or else its folder in Finder. Also travels in a
-/// notification's userInfo, so clicking the notification goes to the same place.
+/// The workspace and its notifications use the same destination.
 struct Target {
     var path: String
     var conductorID: String?
     var session: String?
     var pane: String?
+    var rexSession: String?
+    var rexBlock: String?
     var antigravitySession: String?
 
     init(_ w: Workspace, _ a: Agent?) {
         path = w.path
         conductorID = w.conductorID
         session = a?.conductorSession
+        rexSession = a?.rexSession
+        rexBlock = a?.source == .rex ? a?.id : nil
         pane = a?.herdrPane ?? w.agents.first { $0.herdrPane != nil }?.herdrPane
         antigravitySession = a?.antigravitySession ?? w.agents.first { $0.antigravitySession != nil }?.antigravitySession
     }
@@ -984,6 +1063,8 @@ struct Target {
         conductorID = userInfo["conductorID"] as? String
         session = userInfo["session"] as? String
         pane = userInfo["pane"] as? String
+        rexSession = userInfo["rexSession"] as? String
+        rexBlock = userInfo["rexBlock"] as? String
         antigravitySession = userInfo["antigravitySession"] as? String
     }
 
@@ -992,19 +1073,34 @@ struct Target {
         u["conductorID"] = conductorID
         u["session"] = session
         u["pane"] = pane
+        u["rexSession"] = rexSession
+        u["rexBlock"] = rexBlock
         u["antigravitySession"] = antigravitySession
         return u
     }
 
     var appName: String {
-        pane != nil ? "herdr" : conductorID != nil ? "Conductor" : antigravitySession != nil ? "Antigravity" : "Finder"
+        rexBlock != nil ? "Rex" : pane != nil ? "herdr" : conductorID != nil ? "Conductor" : antigravitySession != nil ? "Antigravity" : "Finder"
     }
 
     // Each branch also activates the app it targets: a link or a pane switch on
     // its own changes the app's view without bringing its window forward, so
     // on another display or Space nothing visible happens.
     func open() {
-        if let pane, pane.hasPrefix("hc:") {
+        if let rexSession, let rexBlock {
+            Task.detached {
+                let clients = rex(["client", "ls", "--json"])?["clients"] as? [[String: Any]]
+                let client = clients?.first {
+                    ($0["info"] as? [String: Any])?["kind"] as? String == "app" &&
+                    ($0["principal"] as? [String: Any])?["transport"] as? String == "unix"
+                }
+                if let id = client?["client_id"] as? String {
+                    _ = rex(["-C", id, "do", "session.select", "session_id=" + rexSession])
+                }
+                _ = rex(["focus", "-s", rexSession, rexBlock])
+                await MainActor.run { _ = NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Rex.app")) }
+            }
+        } else if let pane, pane.hasPrefix("hc:") {
             // The Herdr app has no way to focus a terminal from outside it.
             NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Herdr.app"))
         } else if let pane {
@@ -1065,6 +1161,7 @@ func herdrTerminalApp() -> URL? {
 extension Workspace {
     /// The agent that most needs attention.
     var lead: Agent? { agents.min { $0.status < $1.status } }
+    var sources: Set<String> { Set([source.rawValue] + agents.map { $0.source.rawValue }) }
     var target: Target { Target(self, lead) }
     var title: String { repo.isEmpty || repo == name ? name : "\(repo) / \(name)" }
 }
@@ -1076,7 +1173,7 @@ struct AgentsView: View {
     @State private var showStale = false
     @State private var path: [String] = []
     @AppStorage("agentsSource") private var filter = "" // a Source's rawValue; empty shows every source
-    private let grid = [GridItem(.adaptive(minimum: 380), spacing: 12, alignment: .top)]
+    private let grid = [GridItem(.adaptive(minimum: 354), spacing: 16, alignment: .top)]
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -1101,9 +1198,13 @@ struct AgentsView: View {
     var content: some View {
         VStack(alignment: .leading, spacing: 22) {
             if store.workspaces.isEmpty {
-                Text("No open workspaces or running agents found.").foregroundStyle(.secondary)
+                ContentUnavailableView("No workspaces open", systemImage: "square.grid.2x2",
+                                       description: Text("Running agents will appear here."))
             } else {
-                filters
+                ViewThatFits(in: .horizontal) {
+                    filters.fixedSize()
+                    ScrollView(.horizontal) { filters }.scrollIndicators(.hidden)
+                }
             }
             section("Needs you", tint: needsColor, store.section(.needsYou))
             // Idle comes before Working: an idle agent has finished and is
@@ -1118,14 +1219,14 @@ struct AgentsView: View {
         .padding(20)
     }
 
-    func shown(_ items: [Workspace]) -> [Workspace] { filter.isEmpty ? items : items.filter { $0.source.rawValue == filter } }
+    func shown(_ items: [Workspace]) -> [Workspace] { filter.isEmpty ? items : items.filter { $0.sources.contains(filter) } }
 
     var filters: some View {
         HStack(spacing: 6) {
-            chip("all", tint: .primary, count: store.workspaces.count, value: "")
+            chip("All sources", tint: palette.command, count: store.workspaces.count, value: "")
             ForEach(Source.allCases, id: \.self) { s in
-                let n = store.workspaces.filter { $0.source == s }.count
-                if n > 0 { chip(s.rawValue.lowercased(), tint: s.tint, count: n, value: s.rawValue) }
+                let n = store.workspaces.filter { $0.sources.contains(s.rawValue) }.count
+                if n > 0 { chip(s.rawValue, tint: s.tint, count: n, value: s.rawValue) }
             }
         }
     }
@@ -1136,12 +1237,12 @@ struct AgentsView: View {
             HStack(spacing: 6) {
                 Circle().fill(tint).frame(width: 6, height: 6)
                 Text(title)
-                Text("\(count)").foregroundStyle(.tertiary)
+                Text("\(count)").monospacedDigit().foregroundStyle(.secondary)
             }
-            .font(mono(11))
-            .padding(.horizontal, 10).padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? tint.opacity(0.18) : Chrome.raised))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(on ? tint.opacity(0.6) : Chrome.hairline))
+            .font(.system(size: 12, weight: on ? .semibold : .regular))
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(Capsule().fill(on ? tint.opacity(0.14) : Chrome.surface))
+            .overlay(Capsule().strokeBorder(on ? tint.opacity(0.45) : Chrome.hairline))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1149,9 +1250,10 @@ struct AgentsView: View {
 
     func header(_ title: String, tint: Color, count: Int) -> some View {
         HStack(spacing: 7) {
-            Circle().fill(tint).frame(width: 6, height: 6)
-            Text(title).sectionLabel()
-            Text("\(count)").font(mono(11)).foregroundStyle(.tertiary)
+            Circle().fill(tint).frame(width: 8, height: 8)
+            Text(title).font(.system(size: 16, weight: .semibold))
+            Text(count.formatted()).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                .padding(.horizontal, 7).padding(.vertical, 2).background(Chrome.raised, in: Capsule())
         }
     }
 
@@ -1161,7 +1263,7 @@ struct AgentsView: View {
         if !items.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 header(title, tint: tint, count: items.count)
-                LazyVGrid(columns: grid, spacing: 12) { ForEach(items) { card($0) } }
+                LazyVGrid(columns: grid, spacing: 16) { ForEach(items) { card($0) } }
             }
         }
     }
@@ -1181,7 +1283,7 @@ struct AgentsView: View {
                 }
                 .buttonStyle(.plain)
                 if showStale {
-                    LazyVGrid(columns: grid, spacing: 12) { ForEach(stale) { card($0) } }
+                    LazyVGrid(columns: grid, spacing: 16) { ForEach(stale) { card($0) } }
                 }
             }
         }
@@ -1222,44 +1324,47 @@ struct WorkspaceCard: View {
 
     var body: some View {
         let w = workspace
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+        let accent = repoColor(repoKey(w))
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill").font(.system(size: 15))
+                    .foregroundStyle(accent.gradient).frame(width: 34, height: 34)
+                    .background(accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 7) {
-                        Circle().fill(color(w.status).opacity(w.status == .idle ? 0.5 : 1)).frame(width: 7, height: 7)
+                    HStack(spacing: 4) {
                         if !w.repo.isEmpty && w.repo != w.name {
-                            Text(w.repo).foregroundStyle(repoColor(w.repo))
-                            Text("/").foregroundStyle(.tertiary).padding(.horizontal, -3)
+                            Text(w.repo).foregroundStyle(.secondary).truncationMode(.middle)
+                            Text("/").foregroundStyle(.tertiary)
                         }
-                        Text(w.name).fontWeight(.semibold)
-                    }
-                    .font(.system(size: 13))
-                    .lineLimit(1)
+                        Text(w.name).fontWeight(.semibold).layoutPriority(1)
+                    }.font(.system(size: 14)).lineLimit(1)
                     if let b = w.branch {
-                        Label(b, systemImage: "arrow.triangle.branch")
-                            .font(mono(11)).foregroundStyle(.secondary).lineLimit(1)
-                            .padding(.leading, 14)
+                        Label(b, systemImage: "arrow.triangle.branch").font(mono(11))
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     }
                 }
-                Spacer(minLength: 6)
+                Spacer(minLength: 0)
                 SourceBadge(source: w.source)
-                AgeChip(createdAt: w.createdAt)
             }
+            Divider()
             ForEach(w.agents) { AgentRow(agent: $0) }
             if let m = w.lead?.lastMessage {
-                Text(markdown(m)).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                Text(markdown(m)).font(.callout).lineSpacing(2).foregroundStyle(.secondary).lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if !w.tasks.isEmpty { TaskList(tasks: w.tasks) }
-            Text(ago(w.lastActivity) == "now" ? "active now" : "active \(ago(w.lastActivity)) ago")
-                .font(mono(10)).foregroundStyle(.tertiary)
+            HStack(spacing: 6) {
+                Label(ago(w.lastActivity) == "now" ? "Active now" : "Active \(ago(w.lastActivity)) ago",
+                      systemImage: "clock")
+                Spacer()
+                AgeChip(createdAt: w.createdAt)
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(hovering ? accent : .secondary)
+            }.font(.caption).foregroundStyle(.secondary)
         }
-        .padding(12)
-        .padding(.leading, 3)
-        .overlay(alignment: .leading) { Rectangle().fill(repoColor(repoKey(w))).frame(width: 3) }
+        .padding(16)
         .surface(hovering: hovering, border: w.status == .needsYou ? needsColor.opacity(0.45) : Chrome.hairline,
                  tint: w.status == .idle ? nil : color(w.status))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .contextMenu { WorkspaceActions(workspace: w) }
@@ -1274,7 +1379,11 @@ struct AgentRow: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
                 KindIcon(kind: agent.kind)
-                Text(agent.title).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
+                if agent.source == .rex {
+                    Text(agent.rexLabel.map { "Rex · " + $0 } ?? "Rex").font(.caption).foregroundStyle(Source.rex.tint)
+                        .lineLimit(1).help("Rex")
+                }
+                Text(agent.title).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 4)
                 StatusPill(status: agent.status, label: agent.label, since: agent.since)
             }
@@ -1352,6 +1461,9 @@ struct StatusPill: View {
                 .animation(.easeInOut(duration: 0.9).repeatForever(), value: pulse)
             Text("\(label) · \(ago(since))").font(mono(10))
         }
+        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(tint.opacity(0.10), in: Capsule())
         .foregroundStyle(status == .idle ? Color.secondary : tint)
         .onAppear { pulse = true }
     }
@@ -1361,8 +1473,8 @@ struct SourceBadge: View {
     let source: Source
 
     var body: some View {
-        Text(source.rawValue.lowercased())
-            .font(mono(10, .medium))
+        Text(source.rawValue)
+            .font(.system(size: 11, weight: .medium)).fixedSize()
             .foregroundStyle(source.tint)
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(source.tint.opacity(0.15)))
